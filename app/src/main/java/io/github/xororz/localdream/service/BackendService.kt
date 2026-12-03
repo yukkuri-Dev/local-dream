@@ -694,11 +694,11 @@ class BackendService : Service() {
             if (line.isEmpty() || line.startsWith("#") || !line.contains('=')) continue
             val key = line.substringBefore('=').trim()
             val value = line.substringAfter('=').trim()
-            if (key.startsWith("GGML_")) {
+            if ((key.startsWith("GGML_") || key.startsWith("LOCALDREAM_"))) {
                 env[key] = value
                 Log.i(TAG, "$BACKEND_ENV_FILE: $key=$value")
             } else {
-                Log.w(TAG, "$BACKEND_ENV_FILE: ignoring $key (only GGML_* is allowed)")
+                Log.w(TAG, "$BACKEND_ENV_FILE: ignoring $key (only GGML_* and LOCALDREAM_* are allowed)")
             }
         }
     }
