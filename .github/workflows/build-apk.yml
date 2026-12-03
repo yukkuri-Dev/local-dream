@@ -1,0 +1,235 @@
+name: Build APK
+
+# Builds the native core (QNN), the DiT engine plus its Hexagon HTP skels, and
+# the APK. The Hexagon SDK and NDK come from the public Snapdragon toolchain
+# image that llama.cpp documents; the QNN SDK is Qualcomm's public direct
+# download. Nothing here needs a Qualcomm login.
+#
+# Signing: set the repository secrets below to sign with your own key. Without
+# them a throwaway key is generated, so the APK cannot update an install signed
+# with another key (uninstall first; models kept under Download/LocalDream
+# survive that, models in app storage do not).
+#   RELEASE_KEYSTORE_BASE64  base64 of the .jks
+#   RELEASE_STORE_PASSWORD
+#   RELEASE_KEY_ALIAS
+#   RELEASE_KEY_PASSWORD
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: Product flavor
+        type: choice
+        options: [basic, filter]
+        default: basic
+  push:
+    paths:
+      - app/**
+      - gradle/**
+      - '*.gradle.kts'
+      - .github/workflows/build-apk.yml
+  pull_request:
+    paths:
+      - app/**
+      - .github/workflows/build-apk.yml
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QNN_VERSION: 2.51.0.260929
+  TOOLCHAIN_IMAGE: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
+
+jobs:
+  native:
+    name: Native libraries and HTP skels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache QNN SDK
+        id: qnn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/qnn
+          key: qnn-${{ env.QNN_VERSION }}-pruned-v1
+
+      - name: Download QNN SDK
+        if: steps.qnn-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          url="https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QNN_VERSION}/v${QNN_VERSION}.zip"
+          curl -fL --retry 3 -o /tmp/qnn.zip "$url"
+          unzip -q /tmp/qnn.zip -d /tmp/qnn-full
+          rm /tmp/qnn.zip
+          src="/tmp/qnn-full/qairt/${QNN_VERSION}"
+          dst="$HOME/qnn/qairt/${QNN_VERSION}"
+          # Keep only what app/src/main/cpp/CMakeLists.txt reads.
+          mkdir -p "$dst/lib" "$dst/examples/QNN"
+          cp -a "$src/include" "$dst/"
+          cp -a "$src/LICENSE.pdf" "$src/NOTICE.txt" "$src/QNN_NOTICE.txt" "$dst/"
+          cp -a "$src/examples/QNN/SampleApp" "$dst/examples/QNN/"
+          cp -a "$src/lib/aarch64-android" "$dst/lib/"
+          for v in 68 69 73 75 79 81 85; do
+            mkdir -p "$dst/lib/hexagon-v$v"
+            cp -a "$src/lib/hexagon-v$v/unsigned" "$dst/lib/hexagon-v$v/"
+          done
+          rm -rf /tmp/qnn-full
+          du -sh "$HOME/qnn"
+
+      - name: Pull toolchain image
+        run: docker pull --platform linux/amd64 "$TOOLCHAIN_IMAGE"
+
+      - name: Build native libraries in toolchain container
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$HOME/qnn:/qnn:ro" \
+            -e QNN_SDK_ROOT="/qnn/qairt/${QNN_VERSION}" \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -w /workspace \
+            --user root \
+            --entrypoint bash \
+            "$TOOLCHAIN_IMAGE" \
+            -euo pipefail -c '
+              need=""
+              command -v git   >/dev/null || need="$need git"
+              command -v ninja >/dev/null || need="$need ninja-build"
+              command -v unzip >/dev/null || need="$need unzip"
+              if [ -n "$need" ]; then
+                apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $need
+              fi
+              # The checkout belongs to the runner user; CMake runs git apply in it.
+              git config --global --add safe.directory "*"
+
+              # Prefer what the image exports; fall back to its documented layout
+              # (/opt/hexagon/6.7.0.0, /opt/android-ndk-r28b on v0.8).
+              if [ -z "${HEXAGON_SDK_ROOT:-}" ]; then
+                HEXAGON_SDK_ROOT=$(ls -d /opt/hexagon/*/ 2>/dev/null | sort -V | tail -1 || true)
+              fi
+              if [ -z "${ANDROID_NDK_ROOT:-}" ]; then
+                ANDROID_NDK_ROOT=$(ls -d /opt/android-ndk-*/ 2>/dev/null | sort -V | tail -1 || true)
+              fi
+              export HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT%/}" ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT%/}"
+              test -d "$HEXAGON_SDK_ROOT" || { echo "Hexagon SDK not found in image"; ls /opt; exit 1; }
+              test -d "$ANDROID_NDK_ROOT" || { echo "Android NDK not found in image"; ls /opt; exit 1; }
+              echo "Hexagon SDK: $HEXAGON_SDK_ROOT"
+              echo "Android NDK: $ANDROID_NDK_ROOT"
+              cmake --version
+
+              # CMakePresets.json pins ANDROID_NDK_ROOT=/data/android-ndk-r28.
+              mkdir -p /data && ln -sfn "$ANDROID_NDK_ROOT" /data/android-ndk-r28
+
+              cd /workspace/app/src/main/cpp
+              bash build.sh
+              bash dit/build.sh
+
+              chown -R "$HOST_UID:$HOST_GID" /workspace
+            '
+
+      - name: Check outputs
+        run: |
+          set -euo pipefail
+          ls -la app/src/main/jniLibs/arm64-v8a app/src/main/assets/qnnlibs app/src/main/assets/ditlibs
+          test -s app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
+          test -s app/src/main/jniLibs/arm64-v8a/libdit_engine.so
+          for v in v73 v75 v79 v81 v85; do test -s "app/src/main/assets/ditlibs/libggml-htp-$v.so"; done
+          sha256sum app/src/main/assets/ditlibs/*.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-libs
+          retention-days: 7
+          path: |
+            app/src/main/jniLibs/
+            app/src/main/assets/qnnlibs/
+            app/src/main/assets/ditlibs/
+            app/src/main/assets/licenses/
+
+  apk:
+    name: APK
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-libs
+          path: app/src/main/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          log-accepted-android-sdk-licenses: false
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/release.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$ks"
+            {
+              echo "SIGN_STORE_PASSWORD=$STORE_PASSWORD"
+              echo "SIGN_KEY_ALIAS=$KEY_ALIAS"
+              echo "SIGN_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Using the keystore from secrets"
+          else
+            pw="$(openssl rand -hex 16)"
+            echo "::add-mask::$pw"
+            keytool -genkeypair -v -keystore "$ks" -alias ci -keyalg RSA -keysize 2048 \
+              -validity 3650 -storepass "$pw" -keypass "$pw" \
+              -dname "CN=LocalDream CI" >/dev/null
+            {
+              echo "SIGN_STORE_PASSWORD=$pw"
+              echo "SIGN_KEY_ALIAS=ci"
+              echo "SIGN_KEY_PASSWORD=$pw"
+            } >> "$GITHUB_ENV"
+            echo "::warning::No signing secrets set; signed with a throwaway key. Uninstall any other build before installing."
+          fi
+          echo "SIGN_STORE_FILE=$ks" >> "$GITHUB_ENV"
+
+      - name: Assemble
+        env:
+          FLAVOR: ${{ inputs.flavor || 'basic' }}
+        run: |
+          set -euo pipefail
+          task="assemble${FLAVOR^}Release"
+          ./gradlew "$task" --stacktrace \
+            -PRELEASE_STORE_FILE="$SIGN_STORE_FILE" \
+            -PRELEASE_STORE_PASSWORD="$SIGN_STORE_PASSWORD" \
+            -PRELEASE_KEY_ALIAS="$SIGN_KEY_ALIAS" \
+            -PRELEASE_KEY_PASSWORD="$SIGN_KEY_PASSWORD"
+          find app/build/outputs/apk -name '*.apk' -exec ls -la {} \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalDream-${{ inputs.flavor || 'basic' }}-${{ github.sha }}
+          path: app/build/outputs/apk/**/*.apk
+          retention-days: 14
