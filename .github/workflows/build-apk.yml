@@ -124,6 +124,10 @@ jobs:
               fi
               rustup target add aarch64-linux-android
               cargo --version
+              # Newer rustc denies dangerous_implicit_autorefs, which the pinned
+              # tokenizers-cpp hits in rust/src/lib.rs. It is a lint only; allow
+              # it. CMake clears RUSTFLAGS, so use the encoded form cargo reads first.
+              export CARGO_ENCODED_RUSTFLAGS="-Adangerous_implicit_autorefs"
               # The checkout belongs to the runner user; CMake runs git apply in it.
               git config --global --add safe.directory "*"
 
