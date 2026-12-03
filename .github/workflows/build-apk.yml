@@ -108,9 +108,14 @@ jobs:
               command -v ninja >/dev/null || need="$need ninja-build"
               command -v unzip >/dev/null || need="$need unzip"
               command -v curl  >/dev/null || need="$need curl ca-certificates"
+              # cargo links its build scripts (proc-macro2, serde, ...) for the
+              # host with cc; the image only ships the NDK and Hexagon compilers.
+              command -v cc    >/dev/null || need="$need gcc libc6-dev"
               if [ -n "$need" ]; then
+                grep PRETTY_NAME /etc/os-release || true
                 apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $need
               fi
+              cc --version | head -1
               # tokenizers-cpp builds its Rust half with cargo for the Android target.
               if ! command -v cargo >/dev/null; then
                 curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
