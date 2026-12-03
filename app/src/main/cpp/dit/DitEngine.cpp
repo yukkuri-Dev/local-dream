@@ -166,6 +166,14 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   // model the HTP backend keeps mapped at once (sd.cpp --max-vram syntax).
   // Some devices (e.g. Xperia 1 V, v73) can map only ~2 GiB through FastRPC,
   // less than the 2.4 GB DiT, so the weights must be streamed per segment.
+  // LOCALDREAM_DIT_PARAMS_BACKEND (e.g. "all=disk") overrides params_backend so
+  // the DiT blocks become evictable (only Disk-resident weights can be evicted
+  // when the budget above is smaller than the model).
+  std::string params_backend_override;
+  if (const char *e = std::getenv("LOCALDREAM_DIT_PARAMS_BACKEND"); e && *e) {
+    params_backend_override = e;
+    sd_params.params_backend = params_backend_override.c_str();
+  }
   std::string max_vram_override;
   if (const char *e = std::getenv("LOCALDREAM_DIT_MAX_VRAM"); e && *e) {
     max_vram_override = e;
