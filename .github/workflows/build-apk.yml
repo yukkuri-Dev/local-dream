@@ -195,9 +195,13 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-        with:
-          log-accepted-android-sdk-licenses: false
+      # The runner image ships the Android SDK (ANDROID_HOME). AGP downloads
+      # the platform/build-tools it needs once the licenses are accepted.
+      # (android-actions/setup-android@v3 fails: it installs the removed "tools" package.)
+      - name: Accept Android SDK licenses
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
       - uses: gradle/actions/setup-gradle@v4
 
