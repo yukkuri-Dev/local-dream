@@ -63,6 +63,7 @@ class BackendService : Service() {
         const val RUNTIME_DIR = "runtime_libs"
         private const val RUNTIME_VERSION = "qnn_2_51_0_260929"
         private const val RUNTIME_VERSION_FILE = ".runtime_version"
+        private const val BACKEND_ENV_FILE = "backend.env"
         private const val NOTIFICATION_ID = 2
         private const val CHANNEL_ID = "backend_service_channel"
 
@@ -651,6 +652,7 @@ class BackendService : Service() {
                 // disagrees with the hardware loads the wrong skel.
                 Log.i(TAG, "DiT engine: ADSP_LIBRARY_PATH=$dspPath")
             }
+            applyBackendEnvOverrides(env)
 
             Log.d(TAG, "COMMAND: ${command.joinToString(" ")}")
             Log.d(TAG, "DIR: $runtimeDir")
@@ -673,6 +675,31 @@ class BackendService : Service() {
             Log.e(TAG, "backend start failed", e)
             updateState(BackendState.Error("backend start failed: ${e.message}", config.modelId))
             return false
+        }
+    }
+
+    // Debug aid: extra GGML_* variables for the backend process, one
+    // KEY=VALUE per line in files/backend.env ('#' starts a comment). Lets a
+    // rooted test device move ops off the NPU (GGML_HEXAGON_OPFILTER) or turn
+    // on verbose logging without a rebuild. Only GGML_* keys are accepted so
+    // the file cannot change library or DSP search paths.
+    private fun applyBackendEnvOverrides(env: MutableMap<String, String>) {
+        val file = File(filesDir, BACKEND_ENV_FILE)
+        if (!file.isFile) return
+        val lines = runCatching { file.readLines() }
+            .onFailure { Log.w(TAG, "Read $BACKEND_ENV_FILE failed", it) }
+            .getOrDefault(emptyList())
+        for (raw in lines) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#") || !line.contains('=')) continue
+            val key = line.substringBefore('=').trim()
+            val value = line.substringAfter('=').trim()
+            if (key.startsWith("GGML_")) {
+                env[key] = value
+                Log.i(TAG, "$BACKEND_ENV_FILE: $key=$value")
+            } else {
+                Log.w(TAG, "$BACKEND_ENV_FILE: ignoring $key (only GGML_* is allowed)")
+            }
         }
     }
 
