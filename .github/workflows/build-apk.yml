@@ -107,9 +107,18 @@ jobs:
               command -v git   >/dev/null || need="$need git"
               command -v ninja >/dev/null || need="$need ninja-build"
               command -v unzip >/dev/null || need="$need unzip"
+              command -v curl  >/dev/null || need="$need curl ca-certificates"
               if [ -n "$need" ]; then
                 apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $need
               fi
+              # tokenizers-cpp builds its Rust half with cargo for the Android target.
+              if ! command -v cargo >/dev/null; then
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+                  --default-toolchain stable --target aarch64-linux-android
+                . "$HOME/.cargo/env"
+              fi
+              rustup target add aarch64-linux-android
+              cargo --version
               # The checkout belongs to the runner user; CMake runs git apply in it.
               git config --global --add safe.directory "*"
 
