@@ -30,7 +30,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "io.github.xororz.localdream"
+        applicationId = "io.github.xororz.localdream.test"
         minSdk = 28
 //        minSdk = 31
         targetSdk = 37
