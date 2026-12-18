@@ -286,6 +286,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showFileManagerDialog by remember { mutableStateOf(false) }
+    var showDeveloperOptionsDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showCleanTempDialog by remember { mutableStateOf(false) }
     var tempScanBytes by remember { mutableLongStateOf(0L) }
@@ -528,6 +529,10 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 }
             },
         )
+    }
+
+    if (showDeveloperOptionsDialog) {
+        DeveloperOptionsDialog(onDismiss = { showDeveloperOptionsDialog = false })
     }
 
     if (showFileManagerDialog) {
@@ -1913,6 +1918,16 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                             icon = Icons.Default.SettingsBackupRestore,
                             label = stringResource(R.string.backup_restore),
                             onClick = { showBackupDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    // Developer options (env vars for the native backend)
+                    item {
+                        SettingNavCard(
+                            icon = Icons.Default.Build,
+                            label = stringResource(R.string.developer_options),
+                            onClick = { showDeveloperOptionsDialog = true },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }

@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.BuildConfig
 import io.github.xororz.localdream.R
+import io.github.xororz.localdream.data.DevEnv
 import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.DitResolution
 import io.github.xororz.localdream.data.Model
@@ -167,6 +168,9 @@ class BackendService : Service() {
         val width: Int,
         val height: Int,
         val listenOnAll: Boolean,
+        // Developer env text (settings > developer options). Part of the
+        // config so that changing it restarts the backend to pick it up.
+        val devEnv: String = "",
     )
 
     override fun onCreate() {
@@ -234,7 +238,7 @@ class BackendService : Service() {
         val listenOnAll = getSharedPreferences("app_prefs", MODE_PRIVATE)
             .getBoolean("listen_on_all_addresses", false) ||
             RemoteHostService.isRunning.value
-        return BackendConfig(modelId, backendType, width, height, listenOnAll)
+        return BackendConfig(modelId, backendType, width, height, listenOnAll, DevEnv.load(this))
     }
 
     // Declares the desired backend and converges to it. Cancels any pending
@@ -656,6 +660,13 @@ class BackendService : Service() {
                 // be revisited for every new part, and an override that
                 // disagrees with the hardware loads the wrong skel.
                 Log.i(TAG, "DiT engine: ADSP_LIBRARY_PATH=$dspPath")
+            }
+
+            // Developer overrides last, but only GGML_*/LOCALDREAM_* names get through.
+            val devEnv = DevEnv.parse(config.devEnv)
+            if (devEnv.isNotEmpty()) {
+                env.putAll(devEnv)
+                Log.i(TAG, "Developer env: $devEnv")
             }
 
             Log.d(TAG, "COMMAND: ${command.joinToString(" ")}")

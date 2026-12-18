@@ -536,4 +536,7 @@
     <string name="model_storage_name_clash">Download フォルダは大文字と小文字を区別しないため、次の名前が他のモデルや埋め込みを上書きしてしまいます: %1$s。先に名前を変更するか削除してください。</string>
     <string name="model_storage_conflict">%1$s には既に %2$s があります。どちらかを削除してから、もう一度お試しください。</string>
     <string name="model_storage_moving_blocked">モデルを移動中です。移動が終わってからもう一度お試しください。</string>
+    <string name="developer_options">開発者向けオプション</string>
+    <string name="developer_options_hint">ネイティブバックエンドに渡す環境変数を、1行に NAME=VALUE の形で書きます。受け付けるのは GGML_* と LOCALDREAM_* だけです。次にバックエンドが起動するときに反映され、再起動後も保持されます。例: GGML_HEXAGON_VERBOSE=1、GGML_SCHED_DEBUG=2、GGML_HEXAGON_PROFILE=1</string>
+    <string name="developer_options_ignored">無視されます(GGML_* か LOCALDREAM_* の NAME=VALUE ではありません): %1$s</string>
 </resources>

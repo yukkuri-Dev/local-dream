@@ -536,4 +536,7 @@
     <string name="model_storage_name_clash">Download 文件夹不区分大小写，以下名称会覆盖其他模型或嵌入：%1$s。请先重命名或删除它们。</string>
     <string name="model_storage_conflict">%1$s 中已存在 %2$s。请删除其中一份后重试。</string>
     <string name="model_storage_moving_blocked">正在移动模型，请在移动完成后重试。</string>
+    <string name="developer_options">开发者选项</string>
+    <string name="developer_options_hint">传给原生后端的环境变量,每行一个 NAME=VALUE。只接受 GGML_* 和 LOCALDREAM_* 开头的名称。下次启动后端时生效,重启后仍会保留。示例:GGML_HEXAGON_VERBOSE=1、GGML_SCHED_DEBUG=2、GGML_HEXAGON_PROFILE=1</string>
+    <string name="developer_options_ignored">已忽略(不是 GGML_* 或 LOCALDREAM_* 的 NAME=VALUE):%1$s</string>
 </resources>

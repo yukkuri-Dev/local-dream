@@ -536,4 +536,7 @@
     <string name="model_storage_name_clash">Download 폴더는 대소문자를 구분하지 않으므로 다음 이름이 다른 모델이나 임베딩을 덮어씁니다: %1$s. 먼저 이름을 바꾸거나 삭제하세요.</string>
     <string name="model_storage_conflict">%1$s에 이미 %2$s이(가) 있습니다. 하나를 삭제한 뒤 다시 시도하세요.</string>
     <string name="model_storage_moving_blocked">모델을 이동하는 중입니다. 이동이 끝난 뒤 다시 시도하세요.</string>
+    <string name="developer_options">개발자 옵션</string>
+    <string name="developer_options_hint">네이티브 백엔드에 전달할 환경 변수를 한 줄에 NAME=VALUE 형식으로 입력합니다. GGML_* 와 LOCALDREAM_* 이름만 허용됩니다. 다음에 백엔드가 시작될 때 적용되며 재시작 후에도 유지됩니다. 예: GGML_HEXAGON_VERBOSE=1, GGML_SCHED_DEBUG=2, GGML_HEXAGON_PROFILE=1</string>
+    <string name="developer_options_ignored">무시됨(GGML_* 또는 LOCALDREAM_* 의 NAME=VALUE 가 아님): %1$s</string>
 </resources>

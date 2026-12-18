@@ -547,4 +547,7 @@
     <string name="model_storage_name_clash">The Download folder does not tell upper and lower case apart, so these would overwrite another model or embedding: %1$s. Rename or delete them first.</string>
     <string name="model_storage_conflict">%1$s already contains %2$s. Delete one of the copies, then try again.</string>
     <string name="model_storage_moving_blocked">Models are being moved. Try again once the move has finished.</string>
+    <string name="developer_options">Developer options</string>
+    <string name="developer_options_hint">Environment variables passed to the native backend, one NAME=VALUE per line. Only GGML_* and LOCALDREAM_* names are accepted. Applied the next time the backend starts, and kept across restarts. Example: GGML_HEXAGON_VERBOSE=1, GGML_SCHED_DEBUG=2, GGML_HEXAGON_PROFILE=1</string>
+    <string name="developer_options_ignored">Ignored (not a GGML_* or LOCALDREAM_* NAME=VALUE): %1$s</string>
 </resources>
