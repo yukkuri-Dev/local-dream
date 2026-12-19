@@ -547,4 +547,8 @@
     <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2. 일반(bf16/f16/양자화) matmul이 HMX를 사용하지 않습니다. ConvRot에는 영향이 없습니다.</string>
     <string name="dev_convrot_off">ConvRot 끄기</string>
     <string name="dev_convrot_off_desc">--dit_convrot 없이 DiT를 시작합니다. 모델 폴더에 ConvRot 파일 외에 dit.safetensors 또는 dit.gguf가 있을 때만 적용되며, 없으면 무시됩니다(로그 참고).</string>
+    <string name="dev_convrot_cpu">ConvRot matmul을 CPU로</string>
+    <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1. ConvRot matmul을 HMX 대신 CPU(int8 내적)로 실행합니다. 매우 느리므로 작은 해상도와 적은 스텝으로 시험하세요. 회색이 사라지면 HMX ConvRot 커널이 원인입니다.</string>
+    <string name="dev_vae_cpu">VAE를 CPU로 디코드</string>
+    <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1. VAE 디코드를 HTP 대신 CPU에서 수행합니다. 느리고 메모리를 사용합니다. VAE 문제인지 DiT 문제인지 구분합니다.</string>
 </resources>

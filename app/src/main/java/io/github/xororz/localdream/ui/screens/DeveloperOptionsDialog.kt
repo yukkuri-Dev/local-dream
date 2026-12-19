@@ -45,6 +45,8 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
                 EnvSwitch(R.string.dev_hmx_off, R.string.dev_hmx_off_desc, "GGML_HEXAGON_NHMX", "0")
                 EnvSwitch(R.string.dev_fa_hvx, R.string.dev_fa_hvx_desc, "GGML_HEXAGON_FA_SELECT", "1")
                 EnvSwitch(R.string.dev_mm_no_hmx, R.string.dev_mm_no_hmx_desc, "GGML_HEXAGON_MM_SELECT", "2")
+                EnvSwitch(R.string.dev_convrot_cpu, R.string.dev_convrot_cpu_desc, "GGML_HEXAGON_CONVROT_CPU", "1")
+                EnvSwitch(R.string.dev_vae_cpu, R.string.dev_vae_cpu_desc, "LOCALDREAM_VAE_CPU", "1")
                 ToggleRow(
                     title = stringResource(R.string.dev_convrot_off),
                     description = stringResource(R.string.dev_convrot_off_desc),

@@ -558,4 +558,8 @@
     <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2. The ordinary (bf16/f16/quantized) matmul skips HMX. ConvRot is not affected.</string>
     <string name="dev_convrot_off">ConvRot off</string>
     <string name="dev_convrot_off_desc">Start the DiT without --dit_convrot. Only honoured when dit.safetensors or dit.gguf is next to the ConvRot file in the model folder; otherwise ignored (see the log).</string>
+    <string name="dev_convrot_cpu">ConvRot matmul on the CPU (no HMX)</string>
+    <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1. The ConvRot matmul runs on the CPU (int8 dot product) instead of the HMX kernel. Very slow: use a small size and few steps. If the gray image goes away, the HMX ConvRot kernel is the cause.</string>
+    <string name="dev_vae_cpu">Decode the VAE on the CPU</string>
+    <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1. The VAE decodes on the CPU instead of the HTP. Slow, and it needs memory. Tells a broken VAE apart from a broken DiT.</string>
 </resources>

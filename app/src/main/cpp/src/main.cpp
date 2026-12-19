@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -408,9 +409,18 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
       default:
         break;
     }
+    // Developer option (LOCALDREAM_VAE_CPU=1): decode on the CPU, to tell a broken
+    // image apart from a broken VAE on the HTP.
+    std::string dit_backend = opts.dit_backend;
+    if (const char *vae_cpu = std::getenv("LOCALDREAM_VAE_CPU");
+        vae_cpu && std::atoi(vae_cpu) != 0) {
+      const std::string from = "vae=HTP0";
+      const size_t at = dit_backend.find(from);
+      if (at != std::string::npos) dit_backend.replace(at, from.size(), "vae=cpu");
+    }
     return std::make_unique<PipelineDit>(
         text_encoder, opts.model_dir, engine_path, dit_path, llm_path,
-        llm_vision_path, vae_path, kind, opts.dit_backend,
+        llm_vision_path, vae_path, kind, dit_backend,
         // ConvRot keeps the DiT resident between generations to skip its
         // reload. --lowram trades that for all=disk: on devices whose HTP
         // window cannot hold the DiT next to the TE or VAE (8 Gen 3 at

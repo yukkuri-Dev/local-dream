@@ -71,6 +71,9 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-concat-rows.patch" "
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-rmsnorm-silu-dma.patch" "${SDCPP_DIR}/ggml")
 # One log line with the HTP arch, HMX state, VTCM size and the mm/fa selects, for bug reports.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-device-info.patch" "${SDCPP_DIR}/ggml")
+# MUL_MAT_CONVROT on the CPU, and GGML_HEXAGON_CONVROT_CPU=1 to send it there instead of the HMX kernel.
+# A slow reference path (int8 dotprod) for telling whether the HMX ConvRot matmul is what breaks the image.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-convrot-cpu.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)

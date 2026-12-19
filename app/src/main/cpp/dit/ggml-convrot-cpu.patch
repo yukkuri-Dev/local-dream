@@ -1,0 +1,240 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index ba0c486..0a2ba7b 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -1733,6 +1733,155 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+ /////////////////////////////////
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++// ---- MUL_MAT_CONVROT on the CPU (HMX-free reference path) ----
++// Weights arrive in the logical layout (byte q of row c holds K=2q in the low
++// nibble and K=2q+1 in the high nibble, two's complement). Activations are rotated
++// by the unnormalised regular Hadamard H4^(x)n per group, quantised per row to int8
++// and accumulated in int32, as in docs/int8_convrot.md.
++#define CONVROT_RB 32
++#define CONVROT_CB 4
++
++static size_t ggml_convrot_cpu_wsize(int64_t m, int64_t k, int nth) {
++    return (size_t) m * k + (size_t) m * sizeof(float) + 64 +
++           (size_t) nth * (CONVROT_CB * (size_t) k + 64);
++}
++
++static void ggml_convrot_cpu_rotate(float * v, int64_t k, int group) {
++    for (int64_t g = 0; g < k; g += group) {
++        float * p = v + g;
++        for (int st = 1; st < group; st *= 4) {
++            for (int base = 0; base < group; base += 4 * st) {
++                for (int i = 0; i < st; ++i) {
++                    float * q = p + base + i;
++                    const float a = q[0], b = q[st], c = q[2*st], d = q[3*st];
++                    q[0]    = a + b + c - d;
++                    q[st]   = a + b - c + d;
++                    q[2*st] = a - b + c + d;
++                    q[3*st] = -a + b + c + d;
++                }
++            }
++        }
++    }
++}
++
++static inline int32_t ggml_convrot_cpu_dot(const int8_t * a, const int8_t * b, int64_t k) {
++#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    int32x4_t acc = vdupq_n_s32(0);
++    for (int64_t i = 0; i < k; i += 16) {
++        acc = vdotq_s32(acc, vld1q_s8(a + i), vld1q_s8(b + i));
++    }
++    return vaddvq_s32(acc);
++#else
++    int32_t s = 0;
++    for (int64_t i = 0; i < k; ++i) {
++        s += (int32_t) a[i] * (int32_t) b[i];
++    }
++    return s;
++#endif
++}
++
++static void ggml_convrot_cpu_decode(int8_t * out, const uint8_t * in, int64_t bytes) {
++    int64_t q = 0;
++#if defined(__ARM_NEON)
++    for (; q + 16 <= bytes; q += 16) {
++        const int8x16_t v  = vreinterpretq_s8_u8(vld1q_u8(in + q));
++        const int8x16_t lo = vshrq_n_s8(vshlq_n_s8(v, 4), 4);
++        const int8x16_t hi = vshrq_n_s8(v, 4);
++        const int8x16x2_t z = vzipq_s8(lo, hi);
++        vst1q_s8(out + 2*q, z.val[0]);
++        vst1q_s8(out + 2*q + 16, z.val[1]);
++    }
++#endif
++    for (; q < bytes; ++q) {
++        const int8_t b = (int8_t) in[q];
++        out[2*q]     = (int8_t) (b << 4) >> 4;
++        out[2*q + 1] = b >> 4;
++    }
++}
++
++static void ggml_convrot_cpu_run(
++        int ith, int nth, void * wdata,
++        const uint8_t * w, const float * ws, const float * x, const float * tail,
++        float * dst, int64_t k, int64_t k0, int64_t n, int64_t m, int group,
++        void (*barrier)(void *), void * barrier_arg) {
++    int8_t * qx = (int8_t *) wdata;
++    float  * rs = (float *) (qx + (size_t) m * k);
++    int8_t * wb = (int8_t *) GGML_PAD((uintptr_t) (rs + m), 64);
++    wb += (size_t) ith * (CONVROT_CB * (size_t) k + 64);
++
++    const float scale_factor = 1.0f / (127.0f * sqrtf((float) group));
++    float * tmp = (float *) malloc(sizeof(float) * (size_t) k);
++    for (int64_t r = ith; r < m; r += nth) {
++        memcpy(tmp, x + r * k0, sizeof(float) * (size_t) k0);
++        if (tail) {
++            memcpy(tmp + k0, tail + r * (k - k0), sizeof(float) * (size_t) (k - k0));
++        }
++        ggml_convrot_cpu_rotate(tmp, k, group);
++        float amax = 0.0f;
++        for (int64_t i = 0; i < k; ++i) {
++            const float a = fabsf(tmp[i]);
++            amax = a > amax ? a : amax;
++        }
++        const float inv = amax >= 128.0f * FLT_MIN ? 127.0f / amax : 0.0f;
++        int8_t * row = qx + (size_t) r * k;
++        for (int64_t i = 0; i < k; ++i) {
++            float v = rintf(tmp[i] * inv);
++            v = v > 127.0f ? 127.0f : (v < -127.0f ? -127.0f : v);
++            row[i] = (int8_t) v;
++        }
++        rs[r] = amax * scale_factor;
++    }
++    free(tmp);
++    barrier(barrier_arg);
++
++    const int64_t c_per = (n + nth - 1) / nth;
++    const int64_t c0 = ith * c_per;
++    const int64_t c1 = c0 + c_per < n ? c0 + c_per : n;
++    for (int64_t r0 = 0; r0 < m; r0 += CONVROT_RB) {
++        const int64_t r1 = r0 + CONVROT_RB < m ? r0 + CONVROT_RB : m;
++        for (int64_t c = c0; c < c1; c += CONVROT_CB) {
++            const int64_t cn = c + CONVROT_CB < c1 ? CONVROT_CB : c1 - c;
++            for (int64_t j = 0; j < cn; ++j) {
++                ggml_convrot_cpu_decode(wb + j * k, w + (c + j) * (k / 2), k / 2);
++            }
++            for (int64_t r = r0; r < r1; ++r) {
++                const int8_t * a = qx + (size_t) r * k;
++                for (int64_t j = 0; j < cn; ++j) {
++                    const int32_t acc = ggml_convrot_cpu_dot(a, wb + j * k, k);
++                    dst[r * n + c + j] = (float) acc * rs[r] * ws[c + j];
++                }
++            }
++        }
++    }
++}
++
++static void ggml_convrot_cpu_barrier(void * tp) {
++    ggml_barrier((struct ggml_threadpool *) tp);
++}
++
++static void ggml_compute_forward_mul_mat_convrot(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    const struct ggml_tensor * w    = dst->src[0];
++    const struct ggml_tensor * x    = dst->src[1];
++    const struct ggml_tensor * ws   = dst->src[2];
++    const struct ggml_tensor * tail = dst->src[3];
++    GGML_ASSERT(w->type == GGML_TYPE_I8 && x->type == GGML_TYPE_F32 && ws->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
++    GGML_ASSERT(!tail || ggml_is_contiguous(tail));
++    const int64_t k = 2 * w->ne[0];
++    GGML_ASSERT(k % 128 == 0);
++    const int64_t n = w->ne[1];
++    const int64_t m = x->ne[1] * x->ne[2] * x->ne[3];
++    ggml_convrot_cpu_run(params->ith, params->nth, params->wdata, (const uint8_t *) w->data,
++                         (const float *) ws->data, (const float *) x->data,
++                         tail ? (const float *) tail->data : NULL, (float *) dst->data,
++                         k, x->ne[0], n, m, ggml_get_op_params_i32(dst, 0),
++                         ggml_convrot_cpu_barrier, params->threadpool);
++}
++
+ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
+     GGML_ASSERT(params);
+ 
+@@ -2149,6 +2298,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+                 ggml_compute_forward_opt_step_sgd(params, tensor);
+             }
+             break;
++        case GGML_OP_MUL_MAT_CONVROT:
++            {
++                ggml_compute_forward_mul_mat_convrot(params, tensor);
++            }
++            break;
+         case GGML_OP_MUL_MAT_SEGMENTED:
+         case GGML_OP_QKNORM_ROPE:
+         case GGML_OP_GROUP_NORM_AFFINE_SILU:
+@@ -2373,6 +2527,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_CONCAT:
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
++        case GGML_OP_MUL_MAT_CONVROT:
+         case GGML_OP_OUT_PROD:
+             {
+                 n_tasks = n_threads;
+@@ -2917,6 +3072,11 @@ struct ggml_cplan ggml_graph_plan(
+                             cur = GGML_PAD(cur, 64) + n_tasks * ggml_cpu_iqp_scratch_size(node);
+                         }
+                     } break;
++                case GGML_OP_MUL_MAT_CONVROT:
++                    {
++                        cur = ggml_convrot_cpu_wsize(node->src[1]->ne[1] * node->src[1]->ne[2] * node->src[1]->ne[3],
++                                                     2 * node->src[0]->ne[0], n_tasks);
++                    } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
+                         cur = 0;
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index 3477ae5..3830fbe 100644
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -475,8 +475,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_MODULATE:
+         case GGML_OP_GATED_RESIDUAL:
+             return op->type == GGML_TYPE_F32;
+-        case GGML_OP_MUL_MAT_SEGMENTED:
+         case GGML_OP_MUL_MAT_CONVROT:
++            // Reference path for the Hexagon ConvRot matmul: needs the weights in the logical layout.
++            return op->src[0]->type == GGML_TYPE_I8 && ggml_is_contiguous(op->src[0]) &&
++                   op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) &&
++                   (!op->src[3] || ggml_is_contiguous(op->src[3])) &&
++                   (2 * op->src[0]->ne[0]) % 128 == 0;
++        case GGML_OP_MUL_MAT_SEGMENTED:
+         case GGML_OP_QKNORM_ROPE:
+         case GGML_OP_GROUP_NORM_AFFINE_SILU:
+         case GGML_OP_RMS_NORM_MUL_SILU:
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 53ec4b6..3dbcffa 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -95,6 +95,7 @@ static int    opt_profile = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
+ static bool   opt_hostbuf = false;
+ 
+ static int    opt_mm_select = 3; // 3 = HMX -> Tiled -> Flat -> CPU, 2 = Tiled -> Flat -> CPU, 1 = Flat -> CPU
++static int    opt_convrot_cpu = 0; // GGML_HEXAGON_CONVROT_CPU=1: run the ConvRot matmul on the CPU instead of HMX (diagnostic)
+ static int    opt_fa_select = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
+ static int    opt_ar_select = 2; // 2 = fused ALLREDUCE+ADD (DMA, default), 1 = unfused ALLREDUCE (DMA), 0 = fallback to CPY+FENCE
+ 
+@@ -7401,7 +7402,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+ 
+         case GGML_OP_MUL_MAT_CONVROT: {
+             const int group = ggml_get_op_params_i32(op, 0);
+-            supp = sess->n_hmx != 0 && ggml_hexagon_is_convrot_weight(op->src[0]) &&
++            supp = !opt_convrot_cpu && sess->n_hmx != 0 && ggml_hexagon_is_convrot_weight(op->src[0]) &&
+                    (group == 4 || group == 16 || group == 64 || group == 256) &&
+                    ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]) &&
+                    (!op->src[3] || ggml_is_contiguous(op->src[3]));
+@@ -8061,6 +8062,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
+     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
+     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
++    if (const char * str_cc = getenv("GGML_HEXAGON_CONVROT_CPU")) { opt_convrot_cpu = atoi(str_cc); }
+     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
+     opt_ar_select = str_ar_select ? atoi(str_ar_select)                   : opt_ar_select;
+     opt_mbuf      = str_mbuf     ? strtoul(str_mbuf, NULL, 0) * MiB       : opt_mbuf;
