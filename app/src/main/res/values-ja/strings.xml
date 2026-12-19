@@ -539,4 +539,12 @@
     <string name="developer_options">開発者向けオプション</string>
     <string name="developer_options_hint">ネイティブバックエンドに渡す環境変数を、1行に NAME=VALUE の形で書きます。受け付けるのは GGML_* と LOCALDREAM_* だけです。次にバックエンドが起動するときに反映され、再起動後も保持されます。例: GGML_HEXAGON_VERBOSE=1、GGML_SCHED_DEBUG=2、GGML_HEXAGON_PROFILE=1</string>
     <string name="developer_options_ignored">無視されます(GGML_* か LOCALDREAM_* の NAME=VALUE ではありません): %1$s</string>
+    <string name="dev_hmx_off">HMX を使わない(HVX のみ)</string>
+    <string name="dev_hmx_off_desc">GGML_HEXAGON_NHMX=0。HMX で動かせる演算をすべて HVX で動かします。ConvRot の matmul は HMX が必須なので、ConvRot のモデルでは動かないか CPU に落ちる可能性があります。下の ConvRot オプションと併用してください。</string>
+    <string name="dev_fa_hvx">Flash attention を HMX なしで</string>
+    <string name="dev_fa_hvx_desc">GGML_HEXAGON_FA_SELECT=1。attention を HMX ではなく HVX で動かします。</string>
+    <string name="dev_mm_no_hmx">matmul を HMX なしで</string>
+    <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2。通常の(bf16/f16/量子化の)matmul が HMX を使いません。ConvRot には影響しません。</string>
+    <string name="dev_convrot_off">ConvRot を使わない</string>
+    <string name="dev_convrot_off_desc">--dit_convrot を付けずに DiT を起動します。モデルフォルダに ConvRot ファイルとは別に dit.safetensors か dit.gguf がある場合だけ有効で、無ければ無視されます(ログに出ます)。</string>
 </resources>

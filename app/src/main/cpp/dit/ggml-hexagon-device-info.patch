@@ -1,0 +1,19 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index c74d9a7..53ec4b6 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -4012,6 +4012,14 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+         }
+     }
+ 
++    // One self-describing line for bug reports: what the device is and which HMX paths are enabled.
++    GGML_LOG_INFO("ggml-hex: %s device-info: HTP arch v%d, hmx %s (GGML_HEXAGON_NHMX=%d, units %u), "
++                  "vtcm %llu MB, threads %u, mm_select %d (HMX matmul %s), fa_select %d (HMX flash-attn %s)\n",
++                  this->c_name(), opt_arch, this->n_hmx ? "on" : "off", opt_nhmx, this->n_hmx,
++                  (unsigned long long) (this->vtcm_size / (1024 * 1024)), this->n_threads,
++                  opt_mm_select, (this->n_hmx && opt_mm_select >= 3) ? "on" : "off",
++                  opt_fa_select, (this->n_hmx && opt_fa_select >= 2) ? "on" : "off");
++
+     // Enable FastRPC QoS mode
+     {
+         struct remote_rpc_control_latency l;

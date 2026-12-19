@@ -539,4 +539,12 @@
     <string name="developer_options">개발자 옵션</string>
     <string name="developer_options_hint">네이티브 백엔드에 전달할 환경 변수를 한 줄에 NAME=VALUE 형식으로 입력합니다. GGML_* 와 LOCALDREAM_* 이름만 허용됩니다. 다음에 백엔드가 시작될 때 적용되며 재시작 후에도 유지됩니다. 예: GGML_HEXAGON_VERBOSE=1, GGML_SCHED_DEBUG=2, GGML_HEXAGON_PROFILE=1</string>
     <string name="developer_options_ignored">무시됨(GGML_* 또는 LOCALDREAM_* 의 NAME=VALUE 가 아님): %1$s</string>
+    <string name="dev_hmx_off">HMX 끄기(HVX만 사용)</string>
+    <string name="dev_hmx_off_desc">GGML_HEXAGON_NHMX=0. HMX에서 실행할 수 있는 연산을 모두 HVX로 실행합니다. ConvRot matmul은 HMX가 필요하므로 ConvRot 모델에서는 동작하지 않거나 CPU로 처리될 수 있습니다. 아래 ConvRot 옵션과 함께 사용하세요.</string>
+    <string name="dev_fa_hvx">Flash attention을 HMX 없이</string>
+    <string name="dev_fa_hvx_desc">GGML_HEXAGON_FA_SELECT=1. attention을 HMX 대신 HVX에서 실행합니다.</string>
+    <string name="dev_mm_no_hmx">matmul을 HMX 없이</string>
+    <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2. 일반(bf16/f16/양자화) matmul이 HMX를 사용하지 않습니다. ConvRot에는 영향이 없습니다.</string>
+    <string name="dev_convrot_off">ConvRot 끄기</string>
+    <string name="dev_convrot_off_desc">--dit_convrot 없이 DiT를 시작합니다. 모델 폴더에 ConvRot 파일 외에 dit.safetensors 또는 dit.gguf가 있을 때만 적용되며, 없으면 무시됩니다(로그 참고).</string>
 </resources>

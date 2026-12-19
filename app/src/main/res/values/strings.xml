@@ -550,4 +550,12 @@
     <string name="developer_options">Developer options</string>
     <string name="developer_options_hint">Environment variables passed to the native backend, one NAME=VALUE per line. Only GGML_* and LOCALDREAM_* names are accepted. Applied the next time the backend starts, and kept across restarts. Example: GGML_HEXAGON_VERBOSE=1, GGML_SCHED_DEBUG=2, GGML_HEXAGON_PROFILE=1</string>
     <string name="developer_options_ignored">Ignored (not a GGML_* or LOCALDREAM_* NAME=VALUE): %1$s</string>
+    <string name="dev_hmx_off">Turn HMX off (HVX only)</string>
+    <string name="dev_hmx_off_desc">GGML_HEXAGON_NHMX=0. Everything that can run on HMX uses HVX. The ConvRot matmul needs HMX, so with a ConvRot model this will probably not work or fall back to the CPU; use it with the ConvRot option below.</string>
+    <string name="dev_fa_hvx">Flash attention without HMX</string>
+    <string name="dev_fa_hvx_desc">GGML_HEXAGON_FA_SELECT=1. Attention runs on HVX instead of HMX.</string>
+    <string name="dev_mm_no_hmx">Matmul without HMX</string>
+    <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2. The ordinary (bf16/f16/quantized) matmul skips HMX. ConvRot is not affected.</string>
+    <string name="dev_convrot_off">ConvRot off</string>
+    <string name="dev_convrot_off_desc">Start the DiT without --dit_convrot. Only honoured when dit.safetensors or dit.gguf is next to the ConvRot file in the model folder; otherwise ignored (see the log).</string>
 </resources>

@@ -2,6 +2,7 @@ package io.github.xororz.localdream.service
 
 import android.app.*
 import android.content.Intent
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -171,6 +172,8 @@ class BackendService : Service() {
         // Developer env text (settings > developer options). Part of the
         // config so that changing it restarts the backend to pick it up.
         val devEnv: String = "",
+        // Developer option: start the DiT without --dit_convrot (needs a plain DiT file).
+        val noConvRot: Boolean = false,
     )
 
     override fun onCreate() {
@@ -238,7 +241,10 @@ class BackendService : Service() {
         val listenOnAll = getSharedPreferences("app_prefs", MODE_PRIVATE)
             .getBoolean("listen_on_all_addresses", false) ||
             RemoteHostService.isRunning.value
-        return BackendConfig(modelId, backendType, width, height, listenOnAll, DevEnv.load(this))
+        return BackendConfig(
+            modelId, backendType, width, height, listenOnAll,
+            DevEnv.load(this), DevEnv.noConvRot(this),
+        )
     }
 
     // Declares the desired backend and converges to it. Cancels any pending
@@ -536,7 +542,14 @@ class BackendService : Service() {
                     return false
                 }
                 command += listOf("--lib_dir", ditEngineDir.absolutePath)
-                if (DitEngine.usesConvRotWeights() && File(modelsDir, DitEngine.CONVROT_DIT).isFile) {
+                val hasPlainDit = File(modelsDir, "dit.safetensors").isFile ||
+                    File(modelsDir, "dit.gguf").isFile
+                if (config.noConvRot && !hasPlainDit) {
+                    Log.w(TAG, "developer option 'ConvRot off' ignored: no dit.safetensors / dit.gguf in $modelsDir")
+                }
+                if (DitEngine.usesConvRotWeights() && File(modelsDir, DitEngine.CONVROT_DIT).isFile &&
+                    !(config.noConvRot && hasPlainDit)
+                ) {
                     command += "--dit_convrot"
                     // ConvRot keeps the DiT resident (te=disk). The low-memory
                     // toggle switches to all=disk so each stage is freed after use.
@@ -661,6 +674,21 @@ class BackendService : Service() {
                 // disagrees with the hardware loads the wrong skel.
                 Log.i(TAG, "DiT engine: ADSP_LIBRARY_PATH=$dspPath")
             }
+
+            // One line a tester can paste with the native log: what device and what options.
+            val soc = if (Build.VERSION.SDK_INT >= 31) {
+                "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}"
+            } else {
+                "unknown"
+            }
+            Log.i(
+                TAG,
+                "Device: SoC=$soc; ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}); " +
+                    "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}); " +
+                    "app ${BuildConfig.VERSION_NAME}; backend=${config.backendType} " +
+                    "${config.width}x${config.height}; convrot=${"--dit_convrot" in command}; " +
+                    "dev_env=${DevEnv.parse(config.devEnv)}",
+            )
 
             // Developer overrides last, but only GGML_*/LOCALDREAM_* names get through.
             val devEnv = DevEnv.parse(config.devEnv)

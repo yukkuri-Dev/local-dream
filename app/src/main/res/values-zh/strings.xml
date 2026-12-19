@@ -539,4 +539,12 @@
     <string name="developer_options">开发者选项</string>
     <string name="developer_options_hint">传给原生后端的环境变量,每行一个 NAME=VALUE。只接受 GGML_* 和 LOCALDREAM_* 开头的名称。下次启动后端时生效,重启后仍会保留。示例:GGML_HEXAGON_VERBOSE=1、GGML_SCHED_DEBUG=2、GGML_HEXAGON_PROFILE=1</string>
     <string name="developer_options_ignored">已忽略(不是 GGML_* 或 LOCALDREAM_* 的 NAME=VALUE):%1$s</string>
+    <string name="dev_hmx_off">关闭 HMX(仅用 HVX)</string>
+    <string name="dev_hmx_off_desc">GGML_HEXAGON_NHMX=0。凡是能在 HMX 上运行的运算都改用 HVX。ConvRot 的 matmul 必须使用 HMX,因此 ConvRot 模型可能无法运行或回退到 CPU,请配合下面的 ConvRot 选项使用。</string>
+    <string name="dev_fa_hvx">Flash attention 不用 HMX</string>
+    <string name="dev_fa_hvx_desc">GGML_HEXAGON_FA_SELECT=1。attention 在 HVX 而不是 HMX 上运行。</string>
+    <string name="dev_mm_no_hmx">matmul 不用 HMX</string>
+    <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2。普通(bf16/f16/量化)matmul 不使用 HMX,不影响 ConvRot。</string>
+    <string name="dev_convrot_off">关闭 ConvRot</string>
+    <string name="dev_convrot_off_desc">不带 --dit_convrot 启动 DiT。只有模型文件夹里除 ConvRot 文件外还有 dit.safetensors 或 dit.gguf 时才生效,否则忽略(见日志)。</string>
 </resources>

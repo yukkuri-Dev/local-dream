@@ -69,6 +69,8 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-concat-rows.patch" "
 # RMS_NORM_MUL_SILU (Wan VAE) on v73: its 2d DMA needs a plane-sized stride that the 16-bit descriptor
 # cannot hold, so every transfer took the DSP's row-by-row cpu copy. Queue one 1d descriptor per row.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-rmsnorm-silu-dma.patch" "${SDCPP_DIR}/ggml")
+# One log line with the HTP arch, HMX state, VTCM size and the mm/fa selects, for bug reports.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-device-info.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)

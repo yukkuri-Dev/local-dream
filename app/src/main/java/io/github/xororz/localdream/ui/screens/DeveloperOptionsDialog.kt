@@ -1,8 +1,11 @@
 package io.github.xororz.localdream.ui.screens
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -17,12 +20,37 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
     var text by remember { mutableStateOf(DevEnv.load(context)) }
     val rejected = remember(text) { DevEnv.rejected(text) }
+    var noConvRot by remember { mutableStateOf(DevEnv.noConvRot(context)) }
+    val env = DevEnv.parse(text)
+
+    @Composable
+    fun EnvSwitch(titleRes: Int, descRes: Int, name: String, value: String) {
+        ToggleRow(
+            title = stringResource(titleRes),
+            description = stringResource(descRes),
+            checked = env[name] == value,
+            onCheckedChange = { text = DevEnv.with(text, name, if (it) value else null) },
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.developer_options)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // HMX on/off, for telling which HMX user breaks the picture on a device.
+                EnvSwitch(R.string.dev_hmx_off, R.string.dev_hmx_off_desc, "GGML_HEXAGON_NHMX", "0")
+                EnvSwitch(R.string.dev_fa_hvx, R.string.dev_fa_hvx_desc, "GGML_HEXAGON_FA_SELECT", "1")
+                EnvSwitch(R.string.dev_mm_no_hmx, R.string.dev_mm_no_hmx_desc, "GGML_HEXAGON_MM_SELECT", "2")
+                ToggleRow(
+                    title = stringResource(R.string.dev_convrot_off),
+                    description = stringResource(R.string.dev_convrot_off_desc),
+                    checked = noConvRot,
+                    onCheckedChange = { noConvRot = it },
+                )
                 Text(
                     stringResource(R.string.developer_options_hint),
                     style = MaterialTheme.typography.bodySmall,
@@ -50,6 +78,7 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 DevEnv.save(context, text)
+                DevEnv.setNoConvRot(context, noConvRot)
                 onDismiss()
             }) { Text(stringResource(R.string.save)) }
         },
@@ -57,4 +86,28 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         },
     )
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
 }
