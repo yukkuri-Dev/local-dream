@@ -1124,9 +1124,18 @@ inline GenerationResult Pipeline::generate(
         } else {
           xt::xarray<float> noise_pred_batch =
               xt::adapt(unet_out_latents, shape_batch2);
-          xt::xarray<float> uncond = xt::view(noise_pred_batch, 0);
-          xt::xarray<float> txt = xt::view(noise_pred_batch, 1);
+          // xt::range keeps the batch axis: {1, C, H, W}. A bare index
+          // would drop it and hand a 3-D noise_pred to scheduler->step().
+          xt::xarray<float> uncond =
+              xt::view(noise_pred_batch, xt::range(0, 1));
+          xt::xarray<float> txt = xt::view(noise_pred_batch, xt::range(1, 2));
           noise_pred = xt::eval(uncond + req.cfg * (txt - uncond));
+          // TEMP: confirm the composed shape matches the latents.
+          std::cout << "CFG4D noise_pred.shape()==shape: " << std::boolalpha
+                    << (noise_pred.dimension() == shape.size() &&
+                        std::equal(shape.begin(), shape.end(),
+                                   noise_pred.shape().begin()))
+                    << " dim=" << noise_pred.dimension() << "\n";
         }
       }
 
