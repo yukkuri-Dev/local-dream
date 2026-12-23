@@ -574,4 +574,6 @@
     <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0. The fused RoPE op uses the kernel from test10/test11.</string>
     <string name="dev_fast_gelu_off">GELU fusion off</string>
     <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU runs as its own op after the ConvRot matmul.</string>
+    <string name="dev_fast_attn_off">Fast flash attention off</string>
+    <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0. Attention uses the hmx-pipe kernel from test12, with the copies in front of it.</string>
 </resources>

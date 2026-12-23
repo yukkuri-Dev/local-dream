@@ -57,6 +57,7 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
                 )
                 EnvSwitch(R.string.dev_fast_qknorm_off, R.string.dev_fast_qknorm_off_desc, "LOCALDREAM_FAST_QKNORM", "0")
                 EnvSwitch(R.string.dev_fast_gelu_off, R.string.dev_fast_gelu_off_desc, "LOCALDREAM_FAST_GELU", "0")
+                EnvSwitch(R.string.dev_fast_attn_off, R.string.dev_fast_attn_off_desc, "LOCALDREAM_FAST_ATTN", "0")
                 ToggleRow(
                     title = stringResource(R.string.dev_convrot_off),
                     description = stringResource(R.string.dev_convrot_off_desc),

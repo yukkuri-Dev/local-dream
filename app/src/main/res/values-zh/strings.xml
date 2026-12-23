@@ -563,4 +563,6 @@
     <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0。融合后的 RoPE 使用 test10/test11 的内核。</string>
     <string name="dev_fast_gelu_off">关闭 GELU 融合</string>
     <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0。GELU 在 ConvRot matmul 之后作为独立运算执行。</string>
+    <string name="dev_fast_attn_off">关闭快速 flash attention</string>
+    <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0。attention 使用 test12 的 hmx-pipe 内核,前面的 CONT 和 CPY 也会恢复。</string>
 </resources>

@@ -563,4 +563,6 @@
     <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0. 융합된 RoPE를 test10/test11의 커널로 실행합니다.</string>
     <string name="dev_fast_gelu_off">GELU 융합 끄기</string>
     <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU를 ConvRot matmul 뒤에 별도 연산으로 실행합니다.</string>
+    <string name="dev_fast_attn_off">고속 flash attention 끄기</string>
+    <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0. attention을 test12의 hmx-pipe 커널로 실행하며, 앞의 CONT와 CPY도 되돌립니다.</string>
 </resources>

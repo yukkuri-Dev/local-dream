@@ -92,6 +92,12 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fused-
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-fast-kernels.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fast-kernels.patch" "${SDCPP_DIR}")
 
+# Also under FastKernel (LOCALDREAM_FAST_ATTN): an HMX flash attention for the unmasked case whose
+# softmax stays in the tile layout, whose heads overlap, and which reads q, k and v as f32 through
+# permuted views, so the CONT and f16 CPY ops in front of it go away. v73 to v79.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-fast-flash-attn.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fast-flash-attn.patch" "${SDCPP_DIR}")
+
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
