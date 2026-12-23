@@ -1,0 +1,214 @@
+diff --git a/include/ggml.h b/include/ggml.h
+index 5cb87cd..d3b3c7c 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -1426,6 +1426,19 @@ extern "C" {
+             struct ggml_tensor  * theta,
+             float                 eps);
+ 
++    // ggml_qknorm_rope with a choice of pairing and output type.
++    // rotate_half: pair elements (i, i + d/2) instead of (2i, 2i + 1), and apply all four
++    //              entries of theta's [2, 2] matrix for pair i
++    // type:        GGML_TYPE_F32 or GGML_TYPE_F16
++    GGML_API struct ggml_tensor * ggml_qknorm_rope_ext(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * weight,
++            struct ggml_tensor  * theta,
++            float                 eps,
++            bool                  rotate_half,
++            enum ggml_type        type);
++
+     // group normalize along ne0*ne1*n_groups
+     // used in stable-diffusion
+     GGML_API struct ggml_tensor * ggml_group_norm(
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 3dbcffa..ac4c818 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -6133,7 +6133,7 @@ static bool ggml_hexagon_supported_qknorm_rope(const struct ggml_tensor * op) {
+     const struct ggml_tensor * theta  = op->src[2];
+     if (!src || !weight || !theta ||
+         src->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
+-        theta->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++        theta->type != GGML_TYPE_F32 || (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16)) {
+         return false;
+     }
+ 
+diff --git a/src/ggml-hexagon/htp/qknorm-rope-ops.c b/src/ggml-hexagon/htp/qknorm-rope-ops.c
+index 292f935..bd7ed95 100644
+--- a/src/ggml-hexagon/htp/qknorm-rope-ops.c
++++ b/src/ggml-hexagon/htp/qknorm-rope-ops.c
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ 
+ #include "htp-ctx.h"
++#include "hvx-copy.h"
+ #include "hvx-norm.h"
+ 
+ struct qknorm_rope_context {
+@@ -12,7 +13,9 @@ struct qknorm_rope_context {
+     const float * src;
+     const float * weight;
+     const float * theta;
+-    float * dst;
++    uint8_t * dst;
++    uint32_t rotate_half;
++    uint32_t dst_f16;
+     uint32_t head_dim;
+     uint32_t n_heads;
+     uint32_t n_tokens;
+@@ -58,26 +61,79 @@ static inline void qknorm_rope_apply_interleaved(float * restrict dst, const flo
+     }
+ }
+ 
++// Rotate-half layout: theta holds a [2, 2] matrix M per pair (i, i + head_dim/2):
++//   out[i]        = M00 * x[i]        + M01 * x[i + half]
++//   out[i + half] = M11 * x[i + half] + M10 * x[i]
++// i.e. out = x * c + swap_halves(x) * s with c = [M00 | M11] and s = [M01 | M10].
++static inline void qknorm_rope_pack_theta_half(float * restrict c, float * restrict s,
++                                               const float * restrict src, uint32_t head_dim) {
++    const uint32_t half = head_dim / 2;
++    for (uint32_t i = 0; i < half; ++i) {
++        c[i] = src[4 * i + 0];
++        s[i] = src[4 * i + 1];
++        s[half + i] = src[4 * i + 2];
++        c[half + i] = src[4 * i + 3];
++    }
++}
++
++static inline void qknorm_rope_apply_half(float * restrict dst, const float * restrict src,
++                                          const float * restrict c, const float * restrict s,
++                                          uint32_t head_dim) {
++    const HVX_Vector * vx = (const HVX_Vector *) src;
++    const HVX_Vector * vc = (const HVX_Vector *) c;
++    const HVX_Vector * vs = (const HVX_Vector *) s;
++    HVX_Vector * vo = (HVX_Vector *) dst;
++
++    // head_dim is a multiple of 64, so each half is a whole number of vectors
++    const uint32_t nv = head_dim / 32;
++    const uint32_t hv = nv / 2;
++
++    for (uint32_t v = 0; v < nv; ++v) {
++        const HVX_Vector x = vx[v];
++        const HVX_Vector y = vx[v < hv ? v + hv : v - hv];
++        const HVX_Vector xc = Q6_Vqf32_vmpy_VsfVsf(x, vc[v]);
++        const HVX_Vector ys = Q6_Vqf32_vmpy_VsfVsf(y, vs[v]);
++        vo[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(xc, ys));
++    }
++}
++
+ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
+     struct qknorm_rope_context * c = (struct qknorm_rope_context *) data;
+     struct htp_thread_trace * tr = &c->ctx->trace[i];
+     const uint32_t token_first = (uint32_t) (((uint64_t) c->n_tokens * i) / n);
+     const uint32_t token_last = (uint32_t) (((uint64_t) c->n_tokens * (i + 1)) / n);
+     float theta_packed[256] __attribute__((aligned(128)));
++    float sin_packed[256] __attribute__((aligned(128)));
+     float normalized[256] __attribute__((aligned(128)));
++    float rotated[256] __attribute__((aligned(128)));
++    const size_t dst_row_size = (size_t) c->head_dim * (c->dst_f16 ? sizeof(__fp16) : sizeof(float));
+ 
+     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, token_first);
+     for (uint32_t token = token_first; token < token_last; ++token) {
+-        qknorm_rope_pack_theta(theta_packed, c->theta + (size_t) token * 2 * c->head_dim, c->head_dim);
++        const float * theta = c->theta + (size_t) token * 2 * c->head_dim;
++        if (c->rotate_half) {
++            qknorm_rope_pack_theta_half(theta_packed, sin_packed, theta, c->head_dim);
++        } else {
++            qknorm_rope_pack_theta(theta_packed, theta, c->head_dim);
++        }
+         for (uint32_t batch = 0; batch < c->n_batches; ++batch) {
+             for (uint32_t head = 0; head < c->n_heads; ++head) {
+                 const float * src = c->src + (size_t) batch * c->src_batch_stride +
+                                     (size_t) token * c->src_token_stride +
+                                     (size_t) head * c->src_head_stride;
+-                float * dst = c->dst + (((size_t) batch * c->n_heads + head) * c->n_tokens + token) * c->head_dim;
++                uint8_t * dst = c->dst + (((size_t) batch * c->n_heads + head) * c->n_tokens + token) * dst_row_size;
++                float * out = c->dst_f16 ? rotated : (float *) dst;
+                 hvx_fast_rms_norm_mul_f32((const uint8_t *) src, (const uint8_t *) c->weight,
+                                            (uint8_t *) normalized, c->head_dim, c->epsilon);
+-                qknorm_rope_apply_interleaved(dst, normalized, theta_packed, c->head_dim);
++                if (c->rotate_half) {
++                    qknorm_rope_apply_half(out, normalized, theta_packed, sin_packed, c->head_dim);
++                } else {
++                    qknorm_rope_apply_interleaved(out, normalized, theta_packed, c->head_dim);
++                }
++                if (c->dst_f16) {
++                    // the same conversion the CPY op would have applied
++                    hvx_copy_f16_f32_aa(dst, (const uint8_t *) rotated, c->head_dim);
++                }
+             }
+         }
+     }
+@@ -91,7 +147,7 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
+     const struct htp_tensor * dst = octx->dst;
+ 
+     if (!src || !weight || !theta || !dst || src->type != HTP_TYPE_F32 || weight->type != HTP_TYPE_F32 ||
+-        theta->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
++        theta->type != HTP_TYPE_F32 || (dst->type != HTP_TYPE_F32 && dst->type != HTP_TYPE_F16)) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+ 
+@@ -119,7 +175,9 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
+         .src = (const float *) src->data,
+         .weight = (const float *) weight->data,
+         .theta = (const float *) theta->data,
+-        .dst = (float *) dst->data,
++        .dst = (uint8_t *) dst->data,
++        .rotate_half = octx->op_params[1] != 0,
++        .dst_f16 = dst->type == HTP_TYPE_F16,
+         .head_dim = head_dim,
+         .n_heads = n_heads,
+         .n_tokens = n_tokens,
+diff --git a/src/ggml.c b/src/ggml.c
+index d3b044e..f8c8709 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -3224,22 +3224,27 @@ struct ggml_tensor * ggml_rms_norm_inplace(
+     return ggml_rms_norm_impl(ctx, a, eps, true);
+ }
+ 
+-struct ggml_tensor * ggml_qknorm_rope(
++struct ggml_tensor * ggml_qknorm_rope_ext(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+         struct ggml_tensor  * weight,
+         struct ggml_tensor  * theta,
+-        float                 eps) {
++        float                 eps,
++        bool                  rotate_half,
++        enum ggml_type        type) {
+     GGML_ASSERT(a->type == GGML_TYPE_F32);
+     GGML_ASSERT(weight->type == GGML_TYPE_F32);
+     GGML_ASSERT(theta->type == GGML_TYPE_F32);
+     GGML_ASSERT(ggml_nelements(weight) == a->ne[0]);
+     GGML_ASSERT(ggml_nelements(theta) >= a->ne[2] * 2 * a->ne[0]);
+ 
++    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16);
++
+     const int64_t ne[3] = { a->ne[0], a->ne[2], a->ne[1] * a->ne[3] };
+-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
++    struct ggml_tensor * result = ggml_new_tensor(ctx, type, 3, ne);
+ 
+     ggml_set_op_params(result, &eps, sizeof(eps));
++    ggml_set_op_params_i32(result, 1, rotate_half ? 1 : 0);
+     result->op     = GGML_OP_QKNORM_ROPE;
+     result->src[0] = a;
+     result->src[1] = weight;
+@@ -3248,6 +3253,15 @@ struct ggml_tensor * ggml_qknorm_rope(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_qknorm_rope(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * weight,
++        struct ggml_tensor  * theta,
++        float                 eps) {
++    return ggml_qknorm_rope_ext(ctx, a, weight, theta, eps, false, GGML_TYPE_F32);
++}
++
+ // ggml_rms_norm_back
+ 
+ struct ggml_tensor * ggml_rms_norm_back(

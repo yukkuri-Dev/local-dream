@@ -74,6 +74,11 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-device-info.patch" "
 # MUL_MAT_CONVROT on the CPU, and GGML_HEXAGON_CONVROT_CPU=1 to send it there instead of the HMX kernel.
 # A slow reference path (int8 dotprod) for telling whether the HMX ConvRot matmul is what breaks the image.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-convrot-cpu.patch" "${SDCPP_DIR}/ggml")
+# Anima attention: one Hexagon op for QK norm + rotate-half RoPE (ggml_qknorm_rope_ext, with f16 output
+# for k) instead of RMS_NORM, MUL, CONT, MUL, CONCAT, MUL, ADD and CPY. Backends without it keep the
+# table path of stable-diffusion.cpp-anima-rope-table.patch.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-qknorm-rope-half.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fused-rope.patch" "${SDCPP_DIR}")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
