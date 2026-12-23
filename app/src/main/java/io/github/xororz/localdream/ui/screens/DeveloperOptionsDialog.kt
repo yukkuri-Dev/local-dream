@@ -47,6 +47,16 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
                 EnvSwitch(R.string.dev_mm_no_hmx, R.string.dev_mm_no_hmx_desc, "GGML_HEXAGON_MM_SELECT", "2")
                 EnvSwitch(R.string.dev_convrot_cpu, R.string.dev_convrot_cpu_desc, "GGML_HEXAGON_CONVROT_CPU", "1")
                 EnvSwitch(R.string.dev_vae_cpu, R.string.dev_vae_cpu_desc, "LOCALDREAM_VAE_CPU", "1")
+                // Turn single FastKernels off while the main setting stays on.
+                EnvSwitch(R.string.dev_fast_rope_off, R.string.dev_fast_rope_off_desc, "LOCALDREAM_FAST_ROPE", "0")
+                EnvSwitch(
+                    R.string.dev_fast_modulate_off,
+                    R.string.dev_fast_modulate_off_desc,
+                    "LOCALDREAM_FAST_MODULATE",
+                    "0",
+                )
+                EnvSwitch(R.string.dev_fast_qknorm_off, R.string.dev_fast_qknorm_off_desc, "LOCALDREAM_FAST_QKNORM", "0")
+                EnvSwitch(R.string.dev_fast_gelu_off, R.string.dev_fast_gelu_off_desc, "LOCALDREAM_FAST_GELU", "0")
                 ToggleRow(
                     title = stringResource(R.string.dev_convrot_off),
                     description = stringResource(R.string.dev_convrot_off_desc),

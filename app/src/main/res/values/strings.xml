@@ -40,6 +40,8 @@
     <string name="anima_seq_dit_hint">Only with Anima low RAM mode: never keep both DiT halves in memory at the same time. Enable this if you have 12GB RAM but Anima low RAM mode still cannot run. Slower per step.</string>
     <string name="dit_lowram">DiT low memory mode</string>
     <string name="dit_lowram_hint">For DiT models on 8 Gen 2 / 8 Gen 3: load each model on demand and free it after use instead of keeping the DiT loaded. Turn on if generation crashes at large sizes or on the second run. Each generation reloads the DiT, so it takes a few seconds longer.</string>
+    <string name="fast_kernels">FastKernel</string>
+    <string name="fast_kernels_hint">Anima on the DiT engine: use the fused and rewritten HTP kernels. Faster; the picture can differ very slightly from the setting being off. Turn off if a picture breaks or generation fails. Applied the next time the backend starts.</string>
     <string name="captured_logs_title">Captured logs</string>
     <string name="log_saved">Saved to %1$s</string>
     <string name="log_save_failed">Failed to save log</string>
@@ -564,4 +566,12 @@
     <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1. The ConvRot matmul runs on the CPU (int8 dot product) instead of the HMX kernel. Very slow: use a small size and few steps. If the gray image goes away, the HMX ConvRot kernel is the cause.</string>
     <string name="dev_vae_cpu">Decode the VAE on the CPU</string>
     <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1. The VAE decodes on the CPU instead of the HTP. Slow, and it needs memory. Tells a broken VAE apart from a broken DiT.</string>
+    <string name="dev_fast_rope_off">RoPE fusion off</string>
+    <string name="dev_fast_rope_off_desc">LOCALDREAM_FAST_ROPE=0. QK norm and RoPE run as separate ops. The QKNORM_ROPE kernel below is then unused too.</string>
+    <string name="dev_fast_modulate_off">adaLN fusion off</string>
+    <string name="dev_fast_modulate_off_desc">LOCALDREAM_FAST_MODULATE=0. LayerNorm, modulate and the gates run as separate ops.</string>
+    <string name="dev_fast_qknorm_off">QKNORM_ROPE DMA kernel off</string>
+    <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0. The fused RoPE op uses the kernel from test10/test11.</string>
+    <string name="dev_fast_gelu_off">GELU fusion off</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU runs as its own op after the ConvRot matmul.</string>
 </resources>

@@ -38,6 +38,8 @@
     <string name="anima_seq_dit_hint">Anima 저메모리 모드에서만 적용: DiT의 두 부분을 동시에 메모리에 두지 않습니다. RAM이 12GB인데도 Anima 저메모리 모드가 실행되지 않으면 활성화하세요. 스텝마다 느려집니다.</string>
     <string name="dit_lowram">DiT 저메모리 모드</string>
     <string name="dit_lowram_hint">8 Gen 2 / 8 Gen 3의 DiT 모델에만 적용: DiT를 계속 올려 두지 않고, 각 모델을 필요할 때 불러온 뒤 사용 후 해제합니다. 큰 크기나 두 번째 생성에서 강제 종료되면 활성화하세요. 매번 DiT를 다시 불러오므로 생성이 몇 초 느려집니다.</string>
+    <string name="fast_kernels">FastKernel</string>
+    <string name="fast_kernels_hint">DiT 엔진의 Anima에서 융합 및 재작성된 HTP 커널을 사용합니다. 더 빠르지만 그림이 껐을 때와 아주 조금 다를 수 있습니다. 그림이 깨지거나 생성이 실패하면 끄세요. 다음에 백엔드가 시작될 때 적용됩니다.</string>
     <string name="captured_logs_title">수집된 로그</string>
     <string name="log_saved">%1$s에 저장했습니다</string>
     <string name="log_save_failed">로그 저장 실패</string>
@@ -553,4 +555,12 @@
     <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1. ConvRot matmul을 HMX 대신 CPU(int8 내적)로 실행합니다. 매우 느리므로 작은 해상도와 적은 스텝으로 시험하세요. 회색이 사라지면 HMX ConvRot 커널이 원인입니다.</string>
     <string name="dev_vae_cpu">VAE를 CPU로 디코드</string>
     <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1. VAE 디코드를 HTP 대신 CPU에서 수행합니다. 느리고 메모리를 사용합니다. VAE 문제인지 DiT 문제인지 구분합니다.</string>
+    <string name="dev_fast_rope_off">RoPE 융합 끄기</string>
+    <string name="dev_fast_rope_off_desc">LOCALDREAM_FAST_ROPE=0. QK norm과 RoPE를 별도 연산으로 실행합니다. 아래 QKNORM_ROPE 커널도 사용되지 않습니다.</string>
+    <string name="dev_fast_modulate_off">adaLN 융합 끄기</string>
+    <string name="dev_fast_modulate_off_desc">LOCALDREAM_FAST_MODULATE=0. LayerNorm, modulate, 게이트를 별도 연산으로 실행합니다.</string>
+    <string name="dev_fast_qknorm_off">QKNORM_ROPE DMA 커널 끄기</string>
+    <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0. 융합된 RoPE를 test10/test11의 커널로 실행합니다.</string>
+    <string name="dev_fast_gelu_off">GELU 융합 끄기</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU를 ConvRot matmul 뒤에 별도 연산으로 실행합니다.</string>
 </resources>

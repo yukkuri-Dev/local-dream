@@ -174,6 +174,8 @@ class BackendService : Service() {
         val devEnv: String = "",
         // Developer option: start the DiT without --dit_convrot (needs a plain DiT file).
         val noConvRot: Boolean = false,
+        // Fused/rewritten HTP kernels of the DiT engine; off = the previous ops.
+        val fastKernels: Boolean = true,
     )
 
     override fun onCreate() {
@@ -241,9 +243,11 @@ class BackendService : Service() {
         val listenOnAll = getSharedPreferences("app_prefs", MODE_PRIVATE)
             .getBoolean("listen_on_all_addresses", false) ||
             RemoteHostService.isRunning.value
+        val fastKernels = getSharedPreferences("app_prefs", MODE_PRIVATE)
+            .getBoolean("fast_kernels", true)
         return BackendConfig(
             modelId, backendType, width, height, listenOnAll,
-            DevEnv.load(this), DevEnv.noConvRot(this),
+            DevEnv.load(this), DevEnv.noConvRot(this), fastKernels,
         )
     }
 
@@ -673,6 +677,7 @@ class BackendService : Service() {
                 // be revisited for every new part, and an override that
                 // disagrees with the hardware loads the wrong skel.
                 Log.i(TAG, "DiT engine: ADSP_LIBRARY_PATH=$dspPath")
+                env["LOCALDREAM_FAST_KERNELS"] = if (config.fastKernels) "1" else "0"
             }
 
             // One line a tester can paste with the native log: what device and what options.
@@ -687,6 +692,7 @@ class BackendService : Service() {
                     "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}); " +
                     "app ${BuildConfig.VERSION_NAME}; backend=${config.backendType} " +
                     "${config.width}x${config.height}; convrot=${"--dit_convrot" in command}; " +
+                    "fast_kernels=${config.fastKernels}; " +
                     "dev_env=${DevEnv.parse(config.devEnv)}",
             )
 

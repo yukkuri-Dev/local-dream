@@ -86,6 +86,12 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fused-
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-norm-modulate.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fused-adaln.patch" "${SDCPP_DIR}")
 
+# FastKernel: a DMA/VTCM kernel for the rotate-half QKNORM_ROPE, and GELU inside the ConvRot matmul's
+# output stage. The sd.cpp side also adds the LOCALDREAM_FAST_* switches for these and for the two
+# fusions above; switched off, Anima builds the same graph as before.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-fast-kernels.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fast-kernels.patch" "${SDCPP_DIR}")
+
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)

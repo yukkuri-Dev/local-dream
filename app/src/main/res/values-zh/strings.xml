@@ -38,6 +38,8 @@
     <string name="anima_seq_dit_hint">仅在 Anima 低内存模式下生效：不再让 DiT 的两块同时驻留内存。如果你有 12GB 内存但 Anima 低内存模式仍无法运行，请开启此选项。每步速度会变慢。</string>
     <string name="dit_lowram">DiT 低内存模式</string>
     <string name="dit_lowram_hint">仅适用于 8 Gen 2 / 8 Gen 3 上的 DiT 模型：不再让 DiT 常驻，每个模型按需加载、用完即释放。如果在大尺寸或第二次生成时崩溃，请开启此选项。每次生成都会重新加载 DiT，因此会慢几秒。</string>
+    <string name="fast_kernels">FastKernel</string>
+    <string name="fast_kernels_hint">DiT 引擎上的 Anima:使用融合并重写过的 HTP 内核。速度更快,但图像可能与关闭时有极细微的差异。若图像损坏或生成失败,请关闭。下次启动后端时生效。</string>
     <string name="captured_logs_title">已收集的日志</string>
     <string name="log_saved">已保存到 %1$s</string>
     <string name="log_save_failed">日志保存失败</string>
@@ -553,4 +555,12 @@
     <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1。ConvRot matmul 改在 CPU(int8 点积)上运行,而不是 HMX 内核。非常慢,请用小分辨率和少量步数。若灰图消失,说明原因是 HMX 的 ConvRot 内核。</string>
     <string name="dev_vae_cpu">VAE 用 CPU 解码</string>
     <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1。VAE 解码改在 CPU 而不是 HTP 上进行。较慢且占内存。用来区分是 VAE 还是 DiT 出了问题。</string>
+    <string name="dev_fast_rope_off">关闭 RoPE 融合</string>
+    <string name="dev_fast_rope_off_desc">LOCALDREAM_FAST_ROPE=0。QK norm 与 RoPE 作为独立运算执行,下面的 QKNORM_ROPE 内核也不会使用。</string>
+    <string name="dev_fast_modulate_off">关闭 adaLN 融合</string>
+    <string name="dev_fast_modulate_off_desc">LOCALDREAM_FAST_MODULATE=0。LayerNorm、modulate 和门控作为独立运算执行。</string>
+    <string name="dev_fast_qknorm_off">关闭 QKNORM_ROPE 的 DMA 内核</string>
+    <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0。融合后的 RoPE 使用 test10/test11 的内核。</string>
+    <string name="dev_fast_gelu_off">关闭 GELU 融合</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0。GELU 在 ConvRot matmul 之后作为独立运算执行。</string>
 </resources>

@@ -38,6 +38,8 @@
     <string name="anima_seq_dit_hint">Anima 低メモリモード時のみ有効：DiT の 2 つの部分を同時にメモリへ常駐させません。12GB の RAM があっても Anima 低メモリモードが動作しない場合に有効化してください。ステップごとに遅くなります。</string>
     <string name="dit_lowram">DiT 低メモリモード</string>
     <string name="dit_lowram_hint">8 Gen 2 / 8 Gen 3 の DiT モデルのみ：DiT を読み込んだままにせず、各モデルを必要なときに読み込み、使用後に解放します。大きいサイズや 2 回目の生成で落ちる場合に有効化してください。毎回 DiT を読み込み直すため、生成が数秒遅くなります。</string>
+    <string name="fast_kernels">FastKernel</string>
+    <string name="fast_kernels_hint">DiT エンジンの Anima で、融合・書き直した HTP カーネルを使います。速くなりますが、絵がオフのときとごくわずかに変わることがあります。絵が崩れる、生成に失敗する場合はオフにしてください。次にバックエンドが起動するときに反映されます。</string>
     <string name="captured_logs_title">収集されたログ</string>
     <string name="log_saved">%1$s に保存しました</string>
     <string name="log_save_failed">ログの保存に失敗しました</string>
@@ -553,4 +555,12 @@
     <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1。ConvRot の matmul を HMX ではなく CPU(int8 内積)で実行します。非常に遅いので、小さい解像度と少ないステップで試してください。グレーが直れば、原因は HMX の ConvRot カーネルです。</string>
     <string name="dev_vae_cpu">VAE を CPU でデコード</string>
     <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1。VAE のデコードを HTP ではなく CPU で行います。遅く、メモリも使います。VAE が壊れているのか DiT が壊れているのかを切り分けます。</string>
+    <string name="dev_fast_rope_off">RoPE 融合をオフ</string>
+    <string name="dev_fast_rope_off_desc">LOCALDREAM_FAST_ROPE=0。QK norm と RoPE を別々の演算で動かします。下の QKNORM_ROPE カーネルも使われなくなります。</string>
+    <string name="dev_fast_modulate_off">adaLN 融合をオフ</string>
+    <string name="dev_fast_modulate_off_desc">LOCALDREAM_FAST_MODULATE=0。LayerNorm・modulate・ゲートを別々の演算で動かします。</string>
+    <string name="dev_fast_qknorm_off">QKNORM_ROPE の DMA カーネルをオフ</string>
+    <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0。融合した RoPE を test10/test11 のカーネルで動かします。</string>
+    <string name="dev_fast_gelu_off">GELU 融合をオフ</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0。GELU を ConvRot の matmul の後に別の演算で動かします。</string>
 </resources>

@@ -1,0 +1,485 @@
+diff --git a/include/ggml.h b/include/ggml.h
+index 590ea8b..b3fecb8 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -1440,6 +1440,10 @@ extern "C" {
+             bool                  rotate_half,
+             enum ggml_type        type);
+ 
++    // Let the backend use its faster kernel for a ggml_qknorm_rope_ext() op: the same formula with
++    // another order of operations, so results may differ in rounding. Off by default.
++    GGML_API void ggml_qknorm_rope_set_fast(struct ggml_tensor * a, bool fast);
++
+     // group normalize along ne0*ne1*n_groups
+     // used in stable-diffusion
+     GGML_API struct ggml_tensor * ggml_group_norm(
+@@ -1581,6 +1585,10 @@ extern "C" {
+             int32_t               group_size,
+             struct ggml_tensor  * activation_tail);
+ 
++    // Apply GELU to the result of ggml_mul_mat_convrot() before it is written.
++    // Check ggml_backend_supports_op() afterwards: the CPU backend does not have it.
++    GGML_API void ggml_mul_mat_convrot_set_gelu(struct ggml_tensor * a, bool gelu);
++
+     GGML_API struct ggml_tensor * ggml_mul_mat_segmented(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * a,
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 61a38f1..9ca10f9 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -1869,6 +1869,7 @@ static void ggml_compute_forward_mul_mat_convrot(const struct ggml_compute_param
+     const struct ggml_tensor * ws   = dst->src[2];
+     const struct ggml_tensor * tail = dst->src[3];
+     GGML_ASSERT(w->type == GGML_TYPE_I8 && x->type == GGML_TYPE_F32 && ws->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_get_op_params_i32(dst, 1) == 0);  // fused GELU
+     GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+     GGML_ASSERT(!tail || ggml_is_contiguous(tail));
+     const int64_t k = 2 * w->ne[0];
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index 450ecd2..fbf31f2 100644
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -478,7 +478,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return op->type == GGML_TYPE_F32;
+         case GGML_OP_MUL_MAT_CONVROT:
+             // Reference path for the Hexagon ConvRot matmul: needs the weights in the logical layout.
+-            return op->src[0]->type == GGML_TYPE_I8 && ggml_is_contiguous(op->src[0]) &&
++            // The fused GELU (ggml_mul_mat_convrot_set_gelu) is Hexagon only.
++            return ggml_get_op_params_i32(op, 1) == 0 &&
++                   op->src[0]->type == GGML_TYPE_I8 && ggml_is_contiguous(op->src[0]) &&
+                    op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) &&
+                    (!op->src[3] || ggml_is_contiguous(op->src[3])) &&
+                    (2 * op->src[0]->ne[0]) % 128 == 0;
+diff --git a/src/ggml-hexagon/htp/hmx-w4a8-gemm.c b/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
+index 9f01159..a6cf97f 100644
+--- a/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
++++ b/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ 
+ #include "hmx-w4a8-activation.h"
++#include "hvx-sigmoid.h"
+ 
+ enum {
+     TILE_ROWS = 64,
+@@ -84,14 +85,30 @@ static void multiply_panel(void *arg) {
+     (void)*(volatile uint8_t *)(out-1);
+ }
+ 
+-static inline void store_scaled(float *dst, HVX_Vector value, HVX_Vector scale,
+-                                HVX_Vector row_scale, HVX_Vector correction) {
++// x * sigmoid(1.702 * x), the same steps as GGML_UNARY_OP_GELU in unary-ops.c.
++static inline HVX_Vector gelu_quick(HVX_Vector x) {
++    const HVX_Vector g = hvx_vec_fast_sigmoid_f32_guard(
++        hvx_vec_mul_f32_f32(x, hvx_vec_splat_f32(1.702f)), hvx_vec_splat_f32(1.0f),
++        hvx_vec_splat_f32(87.0f), hvx_vec_splat_f32(-87.0f));
++    return hvx_vec_mul_f32_f32(x, g);
++}
++
++static inline HVX_Vector scale_value(HVX_Vector value, HVX_Vector scale,
++                                     HVX_Vector row_scale, HVX_Vector correction) {
+     value = Q6_Vw_vadd_VwVw(value, correction);
+     scale = hvx_vec_mul_f32_f32(scale, row_scale);
+-    *(HVX_Vector *)dst = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
++    return hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+ }
+ 
+-static void write_panel(unsigned int nth, unsigned int ith, void *arg) {
++static inline __attribute__((always_inline)) void store_scaled(
++        float *dst, HVX_Vector value, HVX_Vector scale,
++        HVX_Vector row_scale, HVX_Vector correction, bool gelu) {
++    value = scale_value(value, scale, row_scale, correction);
++    *(HVX_Vector *)dst = gelu ? gelu_quick(value) : value;
++}
++
++static inline __attribute__((always_inline)) void write_panel_impl(
++        unsigned int nth, unsigned int ith, void *arg, bool gelu) {
+     const struct w4a8_panel *p = arg;
+     const size_t tile_bytes = SLICE_BYTES * p->nslices;
+     const uint32_t rows = (p->rows + 3) / 4;
+@@ -130,20 +147,47 @@ static void write_panel(unsigned int nth, unsigned int ith, void *arg) {
+             const HVX_Vector scale = *(const HVX_Vector *)(p->scales + c*32);
+             const HVX_Vector correction = *(const HVX_Vector *)(p->correction + c*32);
+             float *dst = p->dst + (size_t)r*4*p->ld + c*32;
+-            store_scaled(dst, Q6_V_lo_W(even_rows), scale, row_scale[0], correction);
++            if (gelu && remaining > 3) {
++                // All four rows at once, so that the long dependency chains of the sigmoid overlap.
++                HVX_Vector y[4] = {
++                    Q6_V_lo_W(even_rows), Q6_V_lo_W(odd_rows), Q6_V_hi_W(even_rows), Q6_V_hi_W(odd_rows),
++                };
++                #pragma unroll
++                for (unsigned i = 0; i < 4; ++i) {
++                    y[i] = scale_value(y[i], scale, row_scale[i], correction);
++                }
++                #pragma unroll
++                for (unsigned i = 0; i < 4; ++i) {
++                    y[i] = gelu_quick(y[i]);
++                }
++                #pragma unroll
++                for (unsigned i = 0; i < 4; ++i) {
++                    *(HVX_Vector *)(dst + i*p->ld) = y[i];
++                }
++                continue;
++            }
++            store_scaled(dst, Q6_V_lo_W(even_rows), scale, row_scale[0], correction, gelu);
+             if (remaining > 1) {
+-                store_scaled(dst + p->ld, Q6_V_lo_W(odd_rows), scale, row_scale[1], correction);
++                store_scaled(dst + p->ld, Q6_V_lo_W(odd_rows), scale, row_scale[1], correction, gelu);
+             }
+             if (remaining > 2) {
+-                store_scaled(dst + 2*p->ld, Q6_V_hi_W(even_rows), scale, row_scale[2], correction);
++                store_scaled(dst + 2*p->ld, Q6_V_hi_W(even_rows), scale, row_scale[2], correction, gelu);
+             }
+             if (remaining > 3) {
+-                store_scaled(dst + 3*p->ld, Q6_V_hi_W(odd_rows), scale, row_scale[3], correction);
++                store_scaled(dst + 3*p->ld, Q6_V_hi_W(odd_rows), scale, row_scale[3], correction, gelu);
+             }
+         }
+     }
+ }
+ 
++static void write_panel(unsigned int nth, unsigned int ith, void *arg) {
++    write_panel_impl(nth, ith, arg, false);
++}
++
++static void write_panel_gelu(unsigned int nth, unsigned int ith, void *arg) {
++    write_panel_impl(nth, ith, arg, true);
++}
++
+ int op_matmul_convrot(struct htp_ops_context *octx) {
+     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) return HTP_STATUS_OK;
+ 
+@@ -164,6 +208,7 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+     const uint32_t m = x->ne[1] * x->ne[2] * x->ne[3];
+     const uint32_t group_size = octx->op_params[0];
+ 
++    const work_queue_func_t write = octx->op_params[1] ? write_panel_gelu : write_panel;
+     work_queue_func_t prepare = group_size == 256
+         ? prepare_w4a8_activations_h256 : prepare_w4a8_activations;
+     const uint32_t nslices = k <= 4096 ? 3 : 4;
+@@ -251,14 +296,14 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+                 const uint32_t next = nt-j-nb < nb ? nt-j-nb : nb;
+                 dma_queue_push_single_1d(dma, dma_make_ptr(b_buf[slot^1], b + (j+nb)*b_stride), next*b_stride);
+             }
+-            if (j) work_queue_run(ctx->work_queue, write_panel, &jobs[slot^1], ctx->n_threads);
++            if (j) work_queue_run(ctx->work_queue, write, &jobs[slot^1], ctx->n_threads);
+             hmx_queue_pop(ctx->hmx_queue);
+             dma_queue_flush(dma);
+         }
+         if (i+mb < mt) {
+             dma_queue_push_single_1d(dma, dma_make_ptr(b_buf[0], b), nb*b_stride);
+         }
+-        work_queue_run(ctx->work_queue, write_panel, &jobs[slot^1], ctx->n_threads);
++        work_queue_run(ctx->work_queue, write, &jobs[slot^1], ctx->n_threads);
+     }
+     return HTP_STATUS_OK;
+ }
+diff --git a/src/ggml-hexagon/htp/qknorm-rope-ops.c b/src/ggml-hexagon/htp/qknorm-rope-ops.c
+index bd7ed95..c4af0b4 100644
+--- a/src/ggml-hexagon/htp/qknorm-rope-ops.c
++++ b/src/ggml-hexagon/htp/qknorm-rope-ops.c
+@@ -4,6 +4,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
++#include "hex-dma.h"
+ #include "htp-ctx.h"
+ #include "hvx-copy.h"
+ #include "hvx-norm.h"
+@@ -25,6 +26,13 @@ struct qknorm_rope_context {
+     uint32_t src_batch_stride;
+     float epsilon;
+     uint32_t n_threads;
++
++    // DMA path (qknorm_rope_dma_worker)
++    uint32_t block_tokens;
++    size_t src_tile_size;
++    size_t theta_tile_size;
++    size_t dst_tile_size;
++    uint8_t * vtcm;
+ };
+ 
+ static inline void qknorm_rope_pack_theta(float * restrict packed, const float * restrict src, uint32_t head_dim) {
+@@ -140,6 +148,240 @@ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, token_first);
+ }
+ 
++// DMA path for the rotate-half layout.
++//
++// The output is permuted to [head_dim, tokens, heads], so writing it row by row through the L2 cache
++// jumps between n_heads streams that are n_tokens rows apart. Here a block of tokens is loaded into
++// VTCM, computed, collected per head, and every head's rows leave as one contiguous transfer.
++
++#define QKNORM_ROPE_MAX_BLOCK 32u
++#define QKNORM_ROPE_MAX_HEADS 64u
++#define QKNORM_ROPE_GROUP     16u
++
++static inline void qknorm_rope_dma_push(dma_queue * queue, void * dst, const void * src, size_t bytes, uint32_t rows) {
++    // one contiguous row: the stride never matters (v73 2d strides are limited to 16 bits)
++    while (!dma_queue_push(queue, dma_make_ptr(dst, src), bytes, bytes, bytes, rows)) {
++        dma_queue_flush(queue);
++    }
++}
++
++// [M00 M01 M10 M11] per pair -> wc[v] = w[v] * c[v] and ws[v] = w[swapped v] * s[v], see
++// qknorm_rope_pack_theta_half(). Folding the weight in here does it once per token, not per head.
++static inline void qknorm_rope_token_factors(HVX_Vector * restrict wc, HVX_Vector * restrict ws,
++                                             const HVX_Vector * restrict theta, const HVX_Vector * restrict w,
++                                             uint32_t hv) {
++    for (uint32_t v = 0; v < hv; ++v) {
++        const HVX_VectorPair p0 = Q6_W_vdeal_VVR(theta[4 * v + 1], theta[4 * v + 0], -4);
++        const HVX_VectorPair p1 = Q6_W_vdeal_VVR(theta[4 * v + 3], theta[4 * v + 2], -4);
++        const HVX_VectorPair m0 = Q6_W_vdeal_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p0), -4);  // M00, M10
++        const HVX_VectorPair m1 = Q6_W_vdeal_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), -4);  // M01, M11
++        wc[v]      = hvx_vec_mul_f32_f32(w[v], Q6_V_lo_W(m0));
++        ws[v]      = hvx_vec_mul_f32_f32(w[v + hv], Q6_V_lo_W(m1));
++        wc[v + hv] = hvx_vec_mul_f32_f32(w[v + hv], Q6_V_hi_W(m1));
++        ws[v + hv] = hvx_vec_mul_f32_f32(w[v], Q6_V_hi_W(m0));
++    }
++}
++
++// Add neighbouring lanes of a and b: lanes 0-15 hold a's sums, lanes 16-31 b's.
++static inline HVX_Vector qknorm_rope_hadd(HVX_Vector a, HVX_Vector b) {
++    const HVX_VectorPair p = Q6_W_vdeal_VVR(b, a, -4);
++    return hvx_vec_add_f32_f32(Q6_V_lo_W(p), Q6_V_hi_W(p));
++}
++
++// 1/sqrt(mean(x^2) + eps) of up to 16 heads, one per lane.
++static inline HVX_Vector qknorm_rope_group_scale(const HVX_Vector * restrict x, uint32_t nv, uint32_t heads,
++                                                 HVX_Vector inv_dim, HVX_Vector epsilon) {
++    HVX_Vector sum[QKNORM_ROPE_GROUP];
++    for (uint32_t h = 0; h < heads; ++h, x += nv) {
++        HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(x[0], x[0]);
++        for (uint32_t v = 1; v < nv; ++v) {
++            acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(x[v], x[v]));
++        }
++        sum[h] = Q6_Vsf_equals_Vqf32(acc);
++    }
++    for (uint32_t h = heads; h < QKNORM_ROPE_GROUP; ++h) {
++        sum[h] = Q6_V_vzero();
++    }
++    for (uint32_t n = QKNORM_ROPE_GROUP; n > 1; n /= 2) {
++        for (uint32_t i = 0; i < n / 2; ++i) {
++            sum[i] = qknorm_rope_hadd(sum[2 * i], sum[2 * i + 1]);
++        }
++    }
++    const HVX_Vector total = qknorm_rope_hadd(sum[0], sum[0]);
++    return hvx_vec_rsqrt_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(total, inv_dim), epsilon));
++}
++
++static inline __attribute__((always_inline)) void qknorm_rope_head(uint8_t * restrict dst, const HVX_Vector * restrict x,
++                                                                   HVX_Vector scale, const HVX_Vector * restrict wc,
++                                                                   const HVX_Vector * restrict ws, uint32_t hv, bool f16) {
++    HVX_Vector * out = (HVX_Vector *) dst;
++    HVX_Vector lo[4], hi[4];
++    for (uint32_t v = 0; v < hv; ++v) {
++        const HVX_Vector a = hvx_vec_mul_f32_f32(x[v], scale);
++        const HVX_Vector b = hvx_vec_mul_f32_f32(x[v + hv], scale);
++        lo[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, wc[v]),
++                                                             Q6_Vqf32_vmpy_VsfVsf(b, ws[v])));
++        hi[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(b, wc[v + hv]),
++                                                             Q6_Vqf32_vmpy_VsfVsf(a, ws[v + hv])));
++    }
++    if (!f16) {
++        for (uint32_t v = 0; v < hv; ++v) {
++            out[v]      = lo[v];
++            out[v + hv] = hi[v];
++        }
++    } else if (hv == 1) {
++        out[0] = hvx_vec_f32_to_f16(lo[0], hi[0]);
++    } else {
++        // hv is even here, see qknorm_rope_dma_setup()
++        for (uint32_t v = 0; v < hv; v += 2) {
++            out[v / 2]        = hvx_vec_f32_to_f16(lo[v], lo[v + 1]);
++            out[(v + hv) / 2] = hvx_vec_f32_to_f16(hi[v], hi[v + 1]);
++        }
++    }
++}
++
++static void qknorm_rope_dma_block(const struct qknorm_rope_context * c, uint8_t * dst_tile, const uint8_t * src_tile,
++                                  const uint8_t * theta_tile, const HVX_Vector * w, uint32_t count) {
++    const uint32_t nv = c->head_dim / 32;
++    const uint32_t hv = nv / 2;
++    const uint32_t row = c->head_dim * (c->dst_f16 ? sizeof(__fp16) : sizeof(float));
++    const HVX_Vector inv_dim = hvx_vec_splat_f32(1.0f / (float) c->head_dim);
++    const HVX_Vector epsilon = hvx_vec_splat_f32(c->epsilon);
++    const HVX_Vector * x = (const HVX_Vector *) src_tile;
++    const HVX_Vector * theta = (const HVX_Vector *) theta_tile;
++    HVX_Vector wc[8], ws[8];
++
++    for (uint32_t t = 0; t < count; ++t, theta += 2 * nv) {
++        qknorm_rope_token_factors(wc, ws, theta, w, hv);
++        for (uint32_t first = 0; first < c->n_heads; first += QKNORM_ROPE_GROUP) {
++            const uint32_t left = c->n_heads - first;
++            const uint32_t heads = left < QKNORM_ROPE_GROUP ? left : QKNORM_ROPE_GROUP;
++            HVX_Vector scales = qknorm_rope_group_scale(x, nv, heads, inv_dim, epsilon);
++            for (uint32_t h = 0; h < heads; ++h, x += nv) {
++                // [head][token in block]
++                uint8_t * dst = dst_tile + ((size_t) (first + h) * count + t) * row;
++                const HVX_Vector scale = hvx_vec_repl_f32(scales);
++                scales = Q6_V_vror_VR(scales, sizeof(float));
++                if (c->dst_f16) {
++                    qknorm_rope_head(dst, x, scale, wc, ws, hv, true);
++                } else {
++                    qknorm_rope_head(dst, x, scale, wc, ws, hv, false);
++                }
++            }
++        }
++    }
++}
++
++struct qknorm_rope_block {
++    uint32_t batch;
++    uint32_t token;
++    uint32_t count;
++};
++
++// The block starting at row (batch * n_tokens + token); blocks end at batch boundaries.
++static inline struct qknorm_rope_block qknorm_rope_get_block(const struct qknorm_rope_context * c, uint32_t row, uint32_t last) {
++    struct qknorm_rope_block b = { .batch = row / c->n_tokens, .token = row % c->n_tokens, .count = c->block_tokens };
++    if (b.count > last - row) b.count = last - row;
++    if (b.count > c->n_tokens - b.token) b.count = c->n_tokens - b.token;
++    return b;
++}
++
++static inline void qknorm_rope_dma_load(const struct qknorm_rope_context * c, dma_queue * queue, uint8_t * src_tile,
++                                        uint8_t * theta_tile, struct qknorm_rope_block b) {
++    const size_t src_row = (size_t) c->head_dim * c->n_heads * sizeof(float);
++    const size_t theta_row = (size_t) c->head_dim * 2 * sizeof(float);
++    const uint8_t * src = (const uint8_t *) c->src + ((size_t) b.batch * c->n_tokens + b.token) * src_row;
++    const uint8_t * theta = (const uint8_t *) c->theta + (size_t) b.token * theta_row;
++    qknorm_rope_dma_push(queue, src_tile, src, b.count * src_row, 1);
++    qknorm_rope_dma_push(queue, theta_tile, theta, b.count * theta_row, 1);
++}
++
++static void qknorm_rope_dma_worker(unsigned int n, unsigned int i, void * data) {
++    const struct qknorm_rope_context * c = (const struct qknorm_rope_context *) data;
++    const uint32_t rows = c->n_tokens * c->n_batches;
++    const uint32_t first = (uint32_t) (((uint64_t) rows * i) / n);
++    const uint32_t last = (uint32_t) (((uint64_t) rows * (i + 1)) / n);
++    if (first >= last) {
++        return;
++    }
++
++    struct htp_thread_trace * tr = &c->ctx->trace[i];
++    dma_queue * queue = c->ctx->dma[i];
++    const size_t slot_size = c->src_tile_size + c->theta_tile_size + c->dst_tile_size;
++    const size_t dst_row = (size_t) c->head_dim * (c->dst_f16 ? sizeof(__fp16) : sizeof(float));
++    uint8_t * base = c->vtcm + (size_t) i * 2 * slot_size;
++
++    HVX_Vector w[8];
++    memcpy(w, c->weight, c->head_dim * sizeof(float));
++
++    // Queue order per block: n_heads writes that free its output tile, then the two loads.
++    uint32_t prefetch = first;
++    for (uint32_t s = 0; s < 2 && prefetch < last; ++s) {
++        uint8_t * src_tile = base + s * slot_size;
++        uint8_t * theta_tile = src_tile + c->src_tile_size;
++        uint8_t * dst_tile = theta_tile + c->theta_tile_size;
++        const struct qknorm_rope_block b = qknorm_rope_get_block(c, prefetch, last);
++        for (uint32_t h = 0; h < c->n_heads; ++h) {
++            qknorm_rope_dma_push(queue, c->dst, dst_tile, 0, 0);
++        }
++        qknorm_rope_dma_load(c, queue, src_tile, theta_tile, b);
++        prefetch += b.count;
++    }
++
++    uint32_t slot = 0;
++    for (uint32_t row = first; row < last; slot ^= 1) {
++        const struct qknorm_rope_block b = qknorm_rope_get_block(c, row, last);
++        uint8_t * src_tile = base + slot * slot_size;
++        uint8_t * theta_tile = src_tile + c->src_tile_size;
++        uint8_t * dst_tile = theta_tile + c->theta_tile_size;
++        for (uint32_t h = 0; h < c->n_heads + 2; ++h) {
++            dma_queue_pop(queue);
++        }
++
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
++        qknorm_rope_dma_block(c, dst_tile, src_tile, theta_tile, w, b.count);
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
++
++        const size_t bytes = b.count * dst_row;
++        for (uint32_t h = 0; h < c->n_heads; ++h) {
++            uint8_t * dst = c->dst + (((size_t) b.batch * c->n_heads + h) * c->n_tokens + b.token) * dst_row;
++            qknorm_rope_dma_push(queue, dst, dst_tile + h * bytes, bytes, 1);
++        }
++        if (prefetch < last) {
++            const struct qknorm_rope_block next = qknorm_rope_get_block(c, prefetch, last);
++            qknorm_rope_dma_load(c, queue, src_tile, theta_tile, next);
++            prefetch += next.count;
++        }
++        row += b.count;
++    }
++    dma_queue_flush(queue);
++}
++
++// Fills in the DMA fields; false if this shape has to take the row-by-row path.
++static bool qknorm_rope_dma_setup(struct qknorm_rope_context * c) {
++    const uint32_t row = c->head_dim * c->n_heads;
++    if (!c->rotate_half || (c->head_dim != 64 && c->head_dim != 128 && c->head_dim != 256) ||
++        c->n_heads > QKNORM_ROPE_MAX_HEADS || c->src_head_stride != c->head_dim || c->src_token_stride != row ||
++        (c->n_batches > 1 && c->src_batch_stride != row * c->n_tokens) ||
++        (((uintptr_t) c->src | (uintptr_t) c->theta | (uintptr_t) c->dst) & 127)) {
++        return false;
++    }
++    const size_t src_token = (size_t) row * sizeof(float);
++    const size_t theta_token = (size_t) c->head_dim * 2 * sizeof(float);
++    const size_t dst_token = (size_t) row * (c->dst_f16 ? sizeof(__fp16) : sizeof(float));
++    const size_t per_token = (src_token + theta_token + dst_token) * 2 * c->n_threads;
++    const size_t fit = c->ctx->vtcm_size / per_token;
++    if (fit == 0) {
++        return false;
++    }
++    c->block_tokens = fit < QKNORM_ROPE_MAX_BLOCK ? (uint32_t) fit : QKNORM_ROPE_MAX_BLOCK;
++    c->src_tile_size = c->block_tokens * src_token;
++    c->theta_tile_size = c->block_tokens * theta_token;
++    c->dst_tile_size = c->block_tokens * dst_token;
++    c->vtcm = c->ctx->vtcm_base;
++    return true;
++}
++
+ int op_qknorm_rope(struct htp_ops_context * octx) {
+     const struct htp_tensor * src = octx->src[0];
+     const struct htp_tensor * weight = octx->src[1];
+@@ -189,6 +431,12 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
+         .n_threads = n_threads,
+     };
+ 
++    if (octx->op_params[2] != 0 && qknorm_rope_dma_setup(&c)) {
++        work_queue_run(octx->ctx->work_queue, qknorm_rope_dma_worker, &c, n_threads);
++        asm volatile("syncht" ::: "memory");
++        return HTP_STATUS_OK;
++    }
++
+     work_queue_run(octx->ctx->work_queue, qknorm_rope_worker, &c, n_threads);
+     return HTP_STATUS_OK;
+ }
+diff --git a/src/ggml.c b/src/ggml.c
+index a24e3bc..ccbac07 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -3255,6 +3255,11 @@ struct ggml_tensor * ggml_qknorm_rope_ext(
+     return result;
+ }
+ 
++void ggml_qknorm_rope_set_fast(struct ggml_tensor * a, bool fast) {
++    GGML_ASSERT(a->op == GGML_OP_QKNORM_ROPE);
++    ggml_set_op_params_i32(a, 2, fast ? 1 : 0);
++}
++
+ struct ggml_tensor * ggml_qknorm_rope(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+@@ -3609,6 +3614,11 @@ struct ggml_tensor * ggml_mul_mat_convrot(
+     return result;
+ }
+ 
++void ggml_mul_mat_convrot_set_gelu(struct ggml_tensor * a, bool gelu) {
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_CONVROT);
++    ggml_set_op_params_i32(a, 1, gelu ? 1 : 0);
++}
++
+ struct ggml_tensor * ggml_mul_mat_segmented(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,

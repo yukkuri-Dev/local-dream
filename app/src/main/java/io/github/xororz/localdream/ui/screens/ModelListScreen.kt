@@ -1603,6 +1603,11 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                         preferences.getBoolean("dit_lowram", false),
                                     )
                                 }
+                                var fastKernels by remember {
+                                    mutableStateOf(
+                                        preferences.getBoolean("fast_kernels", true),
+                                    )
+                                }
 
                                 SwitchSettingRow(
                                     title = "img2img",
@@ -1872,6 +1877,20 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                         onCheckedChange = {
                                             ditLowRam = it
                                             preferences.edit { putBoolean("dit_lowram", it) }
+                                        },
+                                    )
+                                }
+                                if (DitEngine.isSupportedDevice()) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    )
+                                    SwitchSettingRow(
+                                        title = stringResource(R.string.fast_kernels),
+                                        description = stringResource(R.string.fast_kernels_hint),
+                                        checked = fastKernels,
+                                        onCheckedChange = {
+                                            fastKernels = it
+                                            preferences.edit { putBoolean("fast_kernels", it) }
                                         },
                                     )
                                 }
