@@ -60,6 +60,7 @@ fun DeveloperOptionsDialog(onDismiss: () -> Unit) {
                 EnvSwitch(R.string.dev_fast_attn_off, R.string.dev_fast_attn_off_desc, "LOCALDREAM_FAST_ATTN", "0")
                 EnvSwitch(R.string.dev_fast_vae_off, R.string.dev_fast_vae_off_desc, "LOCALDREAM_FAST_VAE", "0")
                 EnvSwitch(R.string.dev_fast_load_off, R.string.dev_fast_load_off_desc, "LOCALDREAM_FAST_LOAD", "0")
+                EnvSwitch(R.string.dev_fast_stream_off, R.string.dev_fast_stream_off_desc, "LOCALDREAM_FAST_STREAM", "0")
                 EnvSwitch(R.string.dev_profile_summary, R.string.dev_profile_summary_desc, "GGML_HEXAGON_PROFILE", "4")
                 ToggleRow(
                     title = stringResource(R.string.dev_convrot_off),

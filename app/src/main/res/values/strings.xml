@@ -573,13 +573,15 @@
     <string name="dev_fast_qknorm_off">QKNORM_ROPE DMA kernel off</string>
     <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0. The fused RoPE op uses the kernel from test10/test11.</string>
     <string name="dev_fast_gelu_off">GELU fusion off</string>
-    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU runs as its own op after the ConvRot matmul.</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU (Anima) and SwiGLU (Qwen Image 2.1) run as separate ops after the ConvRot matmul.</string>
     <string name="dev_fast_attn_off">Fast flash attention off</string>
     <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0. Attention uses the hmx-pipe kernel from test12, with the copies in front of it.</string>
     <string name="dev_fast_vae_off">Fast VAE kernel off</string>
     <string name="dev_fast_vae_off_desc">LOCALDREAM_FAST_VAE=0. RMS_NORM_MUL_SILU in the Wan VAE (Anima, Qwen Image, Krea 2) uses the kernel from test13.</string>
     <string name="dev_fast_load_off">Fast weight loading off</string>
     <string name="dev_fast_load_off_desc">LOCALDREAM_FAST_LOAD=0. Weights are written to the HTP one tensor at a time, and the Anima DiT file is not read ahead.</string>
+    <string name="dev_fast_stream_off">Weight streaming from RAM off</string>
+    <string name="dev_fast_stream_off_desc">LOCALDREAM_FAST_STREAM=0. DiT weights that do not fit in the DSP address space are read from storage again in every step, without read-ahead.</string>
     <string name="dev_profile_summary">Profile: totals only</string>
     <string name="dev_profile_summary_desc">GGML_HEXAGON_PROFILE=4. Logs the time per op type for each stage (text encoder, DiT, VAE) instead of one line per op, so the log stays short.</string>
 </resources>

@@ -562,13 +562,15 @@
     <string name="dev_fast_qknorm_off">QKNORM_ROPE の DMA カーネルをオフ</string>
     <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0。融合した RoPE を test10/test11 のカーネルで動かします。</string>
     <string name="dev_fast_gelu_off">GELU 融合をオフ</string>
-    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0。GELU を ConvRot の matmul の後に別の演算で動かします。</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0。GELU(Anima)と SwiGLU(Qwen Image 2.1)を ConvRot の matmul の後に別の演算で動かします。</string>
     <string name="dev_fast_attn_off">高速 flash attention をオフ</string>
     <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0。attention を test12 の hmx-pipe カーネルで動かします(手前の CONT と CPY も戻ります)。</string>
     <string name="dev_fast_vae_off">高速 VAE カーネルをオフ</string>
     <string name="dev_fast_vae_off_desc">LOCALDREAM_FAST_VAE=0。Wan VAE(Anima、Qwen Image、Krea 2)の RMS_NORM_MUL_SILU を test13 のカーネルで動かします。</string>
     <string name="dev_fast_load_off">重みの高速ロードをオフ</string>
     <string name="dev_fast_load_off_desc">LOCALDREAM_FAST_LOAD=0。HTP への重みの書き込みを 1 テンソルずつに戻し、Anima の DiT ファイルの先読みもしません。</string>
+    <string name="dev_fast_stream_off">RAM からの重みストリーミングをオフ</string>
+    <string name="dev_fast_stream_off_desc">LOCALDREAM_FAST_STREAM=0。DSP のアドレス空間に入りきらない DiT の重みを、毎ステップ、先読みなしでストレージから読み直します。</string>
     <string name="dev_profile_summary">プロファイル: 集計のみ</string>
     <string name="dev_profile_summary_desc">GGML_HEXAGON_PROFILE=4。演算ごとに 1 行ずつではなく、段階(テキストエンコーダー、DiT、VAE)ごとに演算の種類別の合計時間を出します。ログが短く収まります。</string>
 </resources>

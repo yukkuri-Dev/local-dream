@@ -6,12 +6,7 @@
 
 #include "DitEngine.h"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,9 +15,9 @@
 #include <limits>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
+#include "core/file_readahead.h"
 #include "ggml-backend.h"
 #include "stable-diffusion.h"
 
@@ -86,42 +81,10 @@ void image_to_rgb(const sd_image_t &image, size_t pixel_count, uint8_t *rgb) {
 
 }  // namespace
 
-// Asks the kernel to read a file into the page cache in the background. The DiT weights are only
-// loaded inside the first sampling step; by then the text encoder has run and most of the file can
-// already be in memory.
-class FileReadahead {
- public:
-  void start(const std::string &path) {
-    thread_ = std::thread([this, path] {
-      const auto start = std::chrono::steady_clock::now();
-      const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd < 0) return;
-      const off_t size = lseek(fd, 0, SEEK_END);
-      constexpr off_t kChunk = 8 * 1024 * 1024;
-      for (off_t offset = 0; offset < size && !stop_; offset += kChunk) {
-        if (posix_fadvise(fd, offset, kChunk, POSIX_FADV_WILLNEED) != 0) break;
-      }
-      close(fd);
-      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - start).count();
-      requested_ms_ = static_cast<int>(ms);
-    });
-  }
-  // Milliseconds the requests took, once; -1 while running or when there is nothing to report.
-  int take_result() { return requested_ms_.exchange(-1); }
-  ~FileReadahead() {
-    stop_ = true;
-    if (thread_.joinable()) thread_.join();
-  }
-
- private:
-  std::thread thread_;
-  std::atomic<bool> stop_{false};
-  std::atomic<int> requested_ms_{-1};
-};
-
 struct dit_ctx {
-  FileReadahead readahead;
+  // Reads the DiT file into the page cache while the text encoder runs: its weights are only loaded
+  // inside the first sampling step.
+  sd::FileReadahead readahead;
   sd_ctx_t *sd = nullptr;
   dit_model_kind kind = DIT_MODEL_Z_IMAGE;
   std::string last_error;
@@ -373,7 +336,9 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
     return nullptr;
   }
   if (params->kind == DIT_MODEL_ANIMA && fast_switch_enabled("LOCALDREAM_FAST_LOAD")) {
-    ctx->readahead.start(params->diffusion_model_path);
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(params->diffusion_model_path, ec);
+    if (!ec) ctx->readahead.request({{params->diffusion_model_path, 0, bytes}});
   }
   return ctx;
 }
@@ -490,11 +455,6 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
                             /*denoised=*/true, /*noisy=*/false, nullptr);
   } else {
     sd_set_preview_callback(nullptr, PREVIEW_NONE, 0, false, false, nullptr);
-  }
-
-  if (const int ms = ctx->readahead.take_result(); ms >= 0) {
-    const std::string msg = "[timing] DiT file read-ahead was requested in " + std::to_string(ms) + " ms\n";
-    forward_log(SD_LOG_INFO, msg.c_str(), nullptr);
   }
 
   sd_image_t *images = nullptr;
