@@ -107,9 +107,9 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-fast-load-ti
 # Qwen Image 2.1: SwiGLU inside the ConvRot matmul's output stage (a 400 MB intermediate at 1024 px went
 # through DDR several times), LayerNorm + modulate with separate text and image parameters, a DMA kernel
 # for the interleaved QKNORM_ROPE and the fast flash attention (the LOCALDREAM_FAST_* switches of the
-# Anima kernels). LOCALDREAM_FAST_STREAM: DiT weights evicted from the DSP's address space stay in RAM
-# (parked, mapped again when needed) instead of being read from storage in every step, and what does
-# come from the file is read ahead while the previous segments compute.
+# Anima kernels). LOCALDREAM_FAST_STREAM: DiT weights evicted from the DSP's address space are
+# kept as a plain copy in RAM and copied back when needed, instead of being read from storage and
+# repacked in every step; what does come from the file is read ahead while the previous segments compute.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-qwen21-fast.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-qwen21-fast.patch" "${SDCPP_DIR}")
 

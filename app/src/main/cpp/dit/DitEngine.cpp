@@ -37,6 +37,7 @@ struct ActiveGeneration {
   bool cancelled = false;
   bool sampling = false;
   int sampling_steps = 0;
+  std::string errors;  // error lines logged so far
 };
 
 ActiveGeneration g_active;
@@ -119,6 +120,11 @@ void forward_log(enum sd_log_level_t level, const char *text, void *) {
     g_active.ctx->compute_limit_hit = true;  // logged by the sd.cpp compute-limit patch
   }
   if (g_active.ctx && text) {
+    if (level == SD_LOG_ERROR && g_active.errors.size() < 800) {
+      g_active.errors += g_active.errors.empty() ? "" : " | ";
+      g_active.errors += text;
+      while (!g_active.errors.empty() && g_active.errors.back() == '\n') g_active.errors.pop_back();
+    }
     if (std::strstr(text, "generating image:")) {
       g_active.sampling = true;
     } else if (std::strstr(text, "sampling completed") ||
@@ -465,12 +471,15 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   sd_set_progress_callback(nullptr, nullptr);
   sd_set_preview_callback(nullptr, PREVIEW_NONE, 0, false, false, nullptr);
   const bool cancelled = g_active.cancelled;
+  const std::string errors = g_active.errors;
   g_active = ActiveGeneration{};
   // Clear the sticky cancel flag so the context stays usable afterwards.
   if (cancelled) sd_cancel_generation(ctx->sd, SD_CANCEL_RESET);
 
   if (!ok || image_count < 1 || !images || !images[0].data) {
     ctx->last_error = cancelled ? "cancelled" : "generate_image failed";
+    // The log pipe is closed when a generation fails, so the reason may never get there.
+    if (!cancelled && !errors.empty()) ctx->last_error += ": " + errors;
     if (!cancelled && htp_session_lost(ctx->htp_dev_name)) {
       ctx->htp_lost = true;
       ctx->last_error = kHtpSessionLostMsg;
