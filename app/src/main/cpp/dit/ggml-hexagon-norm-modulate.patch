@@ -1,0 +1,269 @@
+diff --git a/include/ggml.h b/include/ggml.h
+index d3b3c7c..590ea8b 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -612,6 +612,7 @@ extern "C" {
+         GGML_OP_CONV_2D_BIAS,
+         GGML_OP_CONV_2D_UPSCALE,
+         GGML_OP_MUL_MAT_CONVROT,
++        GGML_OP_NORM_MODULATE,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -1498,6 +1499,15 @@ extern "C" {
+             int64_t               split,
+             struct ggml_tensor  * gate1);
+ 
++    // ggml_norm(x, eps) followed by y*(1 + scale) + shift, in one op.
++    // x is F32 [ne0, ...]; scale and shift are F32 [ne0, 1, ...].
++    GGML_API struct ggml_tensor * ggml_norm_modulate(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * scale,
++            struct ggml_tensor  * shift,
++            float                 eps);
++
+     // l2 normalize along rows
+     // used in rwkv v7
+     GGML_API struct ggml_tensor * ggml_l2_norm(
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 0a2ba7b..61a38f1 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -1935,6 +1935,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_gated_residual(params, tensor);
+             } break;
++        case GGML_OP_NORM_MODULATE:
++            {
++                ggml_compute_forward_norm_modulate(params, tensor);
++            } break;
+         case GGML_OP_SQR:
+             {
+                 ggml_compute_forward_sqr(params, tensor);
+@@ -2519,6 +2523,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_DIV:
+         case GGML_OP_MODULATE:
+         case GGML_OP_GATED_RESIDUAL:
++        case GGML_OP_NORM_MODULATE:
+         case GGML_OP_NORM:
+         case GGML_OP_RMS_NORM:
+         case GGML_OP_RMS_NORM_BACK:
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index 3830fbe..450ecd2 100644
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -474,6 +474,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return ggml_is_contiguous(op->src[0]);
+         case GGML_OP_MODULATE:
+         case GGML_OP_GATED_RESIDUAL:
++        case GGML_OP_NORM_MODULATE:
+             return op->type == GGML_TYPE_F32;
+         case GGML_OP_MUL_MAT_CONVROT:
+             // Reference path for the Hexagon ConvRot matmul: needs the weights in the logical layout.
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index e01273b..df28606 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -3911,6 +3911,51 @@ void ggml_compute_forward_norm(
+     }
+ }
+ 
++// ggml_compute_forward_norm_modulate
++
++void ggml_compute_forward_norm_modulate(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * src0  = dst->src[0];
++    const ggml_tensor * scale = dst->src[1];
++    const ggml_tensor * shift = dst->src[2];
++
++    GGML_ASSERT(src0->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_are_same_shape(src0, dst));
++    GGML_ASSERT(src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++
++    const float eps = ggml_get_op_params_f32(dst, 2);
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    GGML_TENSOR_UNARY_OP_LOCALS
++
++    for (int64_t i03 = 0; i03 < ne03; i03++) {
++        for (int64_t i02 = 0; i02 < ne02; i02++) {
++            const float * s = (const float *) ((const char *) scale->data +
++                    (i02 % scale->ne[2])*scale->nb[2] + (i03 % scale->ne[3])*scale->nb[3]);
++            const float * b = (const float *) ((const char *) shift->data +
++                    (i02 % shift->ne[2])*shift->nb[2] + (i03 % shift->ne[3])*shift->nb[3]);
++
++            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
++                const float * x = (const float *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
++                float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
++
++                float sum = 0.0f;
++                ggml_vec_sum_f32(ne00, &sum, x);
++                const float variance = ggml_vec_cvar_f32(ne00, y, x, sum/ne00);
++                ggml_vec_scale_f32(ne00, y, 1.0f/sqrtf(variance + eps));
++
++                for (int64_t i00 = 0; i00 < ne00; i00++) {
++                    y[i00] = (y[i00] + y[i00]*s[i00]) + b[i00];
++                }
++            }
++        }
++    }
++}
++
+ // ggml_compute_forward_group_rms_norm
+ 
+ // fusion kinds that can be combined with the rms_norm computation in a single pass.
+diff --git a/src/ggml-cpu/ops.h b/src/ggml-cpu/ops.h
+index 2728b08..911259f 100644
+--- a/src/ggml-cpu/ops.h
++++ b/src/ggml-cpu/ops.h
+@@ -41,6 +41,7 @@ void ggml_compute_forward_repeat(const struct ggml_compute_params * params, stru
+ void ggml_compute_forward_repeat_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_concat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_silu_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_norm_modulate(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index ac4c818..e9b9d0d 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -6361,6 +6361,7 @@ static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
+         case GGML_OP_QKNORM_ROPE:     return HTP_OP_QKNORM_ROPE;
+         case GGML_OP_RMS_NORM_MUL_SILU: return HTP_OP_RMS_NORM_MUL_SILU;
+         case GGML_OP_MODULATE:        return HTP_OP_MODULATE;
++        case GGML_OP_NORM_MODULATE:   return HTP_OP_MODULATE;
+         case GGML_OP_GATED_RESIDUAL:  return HTP_OP_GATED_RESIDUAL;
+         case GGML_OP_CONV_2D:
+         case GGML_OP_CONV_2D_BIAS:
+@@ -7546,6 +7547,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+ 
+         case GGML_OP_MODULATE:
+         case GGML_OP_GATED_RESIDUAL:
++        case GGML_OP_NORM_MODULATE:
+             supp = ggml_hexagon_supported_modulation(op);
+             break;
+ 
+diff --git a/src/ggml-hexagon/htp/modulation-ops.c b/src/ggml-hexagon/htp/modulation-ops.c
+index 96cf5be..d5fa72c 100644
+--- a/src/ggml-hexagon/htp/modulation-ops.c
++++ b/src/ggml-hexagon/htp/modulation-ops.c
+@@ -4,6 +4,7 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include "hex-dma.h"
+ #include "hex-profile.h"
+@@ -21,6 +22,8 @@ struct modulation_context {
+     uint32_t row_bytes;
+     uint32_t spad_size_per_thread;
+     bool has_second;
++    bool norm;
++    float epsilon;
+     const float * params[4];
+     uint8_t * src0_spad;
+     uint8_t * src1_spad;
+@@ -133,7 +136,14 @@ static void modulation_worker(unsigned int nth, unsigned int ith, void * data) {
+                 const float * src1_row = (const float *) (src1_tile + (size_t) r * mctx->row_bytes);
+                 gated_residual_row(dst_row, src0_row, src1_row, mctx->params[set], mctx->features);
+             } else {
+-                modulate_row(dst_row, src0_row, mctx->params[2u * set],
++                const float * in_row = src0_row;
++                if (mctx->norm) {
++                    // Same kernel as GGML_OP_NORM, then modulate where it landed.
++                    hvx_fast_norm_f32((const uint8_t *) src0_row, (uint8_t *) dst_row,
++                                      (int) mctx->features, mctx->epsilon);
++                    in_row = dst_row;
++                }
++                modulate_row(dst_row, in_row, mctx->params[2u * set],
+                              mctx->params[2u * set + 1u], mctx->features);
+             }
+         }
+@@ -223,6 +233,11 @@ int op_modulation(struct htp_ops_context * octx) {
+     if (split > src0->ne[1]) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
++    const bool norm = !gated && octx->op_params[1] != 0;
++    float epsilon = 0.0f;
++    if (norm) {
++        memcpy(&epsilon, &octx->op_params[2], sizeof(epsilon));
++    }
+     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+         return HTP_STATUS_OK;
+     }
+@@ -251,6 +266,8 @@ int op_modulation(struct htp_ops_context * octx) {
+         .row_bytes = row_bytes,
+         .spad_size_per_thread = 2u * block_rows * row_bytes,
+         .has_second = has_second,
++        .norm = norm,
++        .epsilon = epsilon,
+     };
+ 
+     uint8_t * cursor = octx->ctx->vtcm_base;
+diff --git a/src/ggml.c b/src/ggml.c
+index f8c8709..a24e3bc 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -1117,9 +1117,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "CONV_2D_BIAS",
+     "CONV_2D_UPSCALE",
+     "MUL_MAT_CONVROT",
++    "NORM_MODULATE",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
++static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1243,9 +1244,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "conv2d(x)+b",
+     "conv2d(upscale(x))",
+     "convrot(x)*w*s",
++    "norm(x)*(1+s)+b",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
++static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -3444,6 +3446,31 @@ struct ggml_tensor * ggml_gated_residual(
+     return result;
+ }
+ 
++// ggml_norm_modulate
++
++struct ggml_tensor * ggml_norm_modulate(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * scale,
++        struct ggml_tensor  * shift,
++        float                 eps) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32);
++    GGML_ASSERT(scale->type == GGML_TYPE_F32 && shift->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_can_repeat_token_param(scale, x));
++    GGML_ASSERT(ggml_can_repeat_token_param(shift, x));
++
++    struct ggml_tensor * result = ggml_dup_tensor(ctx, x);
++    // Laid out as GGML_OP_MODULATE's parameters, which the Hexagon kernel shares.
++    ggml_set_op_params_i32(result, 0, (int32_t) x->ne[1]);  // split
++    ggml_set_op_params_i32(result, 1, 1);                   // normalize first
++    ggml_set_op_params_f32(result, 2, eps);
++    result->op     = GGML_OP_NORM_MODULATE;
++    result->src[0] = x;
++    result->src[1] = scale;
++    result->src[2] = shift;
++    return result;
++}
++
+ // ggml_l2_norm
+ 
+ static struct ggml_tensor * ggml_l2_norm_impl(

@@ -80,6 +80,12 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-convrot-cpu.patch" "${SDCPP_
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-qknorm-rope-half.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fused-rope.patch" "${SDCPP_DIR}")
 
+# Anima adaLN: LayerNorm + modulate as one Hexagon op (ggml_norm_modulate) and the gated residuals
+# as ggml_gated_residual, instead of NORM, MUL, ADD, ADD and MUL, ADD round trips through DDR.
+# Backends without the ops keep the separate ones.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-norm-modulate.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fused-adaln.patch" "${SDCPP_DIR}")
+
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
