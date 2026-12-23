@@ -98,6 +98,12 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fast-k
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-fast-flash-attn.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-fast-flash-attn.patch" "${SDCPP_DIR}")
 
+# RMS_NORM_MUL_SILU (Wan VAE) with one DMA pipeline per worker and a table SiLU (LOCALDREAM_FAST_VAE);
+# a vectorized ConvRot repack and parallel weight upload (LOCALDREAM_FAST_LOAD); GGML_HEXAGON_PROFILE=4,
+# which logs totals per op type and stage; "[timing]" lines for loading, every compute and sampling.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-fast-vae-load.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-fast-load-timing.patch" "${SDCPP_DIR}")
+
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)

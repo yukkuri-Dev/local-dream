@@ -565,4 +565,10 @@
     <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0。GELU 在 ConvRot matmul 之后作为独立运算执行。</string>
     <string name="dev_fast_attn_off">关闭快速 flash attention</string>
     <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0。attention 使用 test12 的 hmx-pipe 内核,前面的 CONT 和 CPY 也会恢复。</string>
+    <string name="dev_fast_vae_off">关闭快速 VAE 内核</string>
+    <string name="dev_fast_vae_off_desc">LOCALDREAM_FAST_VAE=0。Wan VAE(Anima、Qwen Image、Krea 2)的 RMS_NORM_MUL_SILU 使用 test13 的内核。</string>
+    <string name="dev_fast_load_off">关闭权重快速加载</string>
+    <string name="dev_fast_load_off_desc">LOCALDREAM_FAST_LOAD=0。权重逐个张量写入 HTP,并且不预读 Anima 的 DiT 文件。</string>
+    <string name="dev_profile_summary">性能分析:仅汇总</string>
+    <string name="dev_profile_summary_desc">GGML_HEXAGON_PROFILE=4。按阶段(文本编码器、DiT、VAE)输出各类算子的总耗时,而不是每个算子一行,日志更短。</string>
 </resources>

@@ -576,4 +576,10 @@
     <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU runs as its own op after the ConvRot matmul.</string>
     <string name="dev_fast_attn_off">Fast flash attention off</string>
     <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0. Attention uses the hmx-pipe kernel from test12, with the copies in front of it.</string>
+    <string name="dev_fast_vae_off">Fast VAE kernel off</string>
+    <string name="dev_fast_vae_off_desc">LOCALDREAM_FAST_VAE=0. RMS_NORM_MUL_SILU in the Wan VAE (Anima, Qwen Image, Krea 2) uses the kernel from test13.</string>
+    <string name="dev_fast_load_off">Fast weight loading off</string>
+    <string name="dev_fast_load_off_desc">LOCALDREAM_FAST_LOAD=0. Weights are written to the HTP one tensor at a time, and the Anima DiT file is not read ahead.</string>
+    <string name="dev_profile_summary">Profile: totals only</string>
+    <string name="dev_profile_summary_desc">GGML_HEXAGON_PROFILE=4. Logs the time per op type for each stage (text encoder, DiT, VAE) instead of one line per op, so the log stays short.</string>
 </resources>

@@ -565,4 +565,10 @@
     <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU를 ConvRot matmul 뒤에 별도 연산으로 실행합니다.</string>
     <string name="dev_fast_attn_off">고속 flash attention 끄기</string>
     <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0. attention을 test12의 hmx-pipe 커널로 실행하며, 앞의 CONT와 CPY도 되돌립니다.</string>
+    <string name="dev_fast_vae_off">고속 VAE 커널 끄기</string>
+    <string name="dev_fast_vae_off_desc">LOCALDREAM_FAST_VAE=0. Wan VAE(Anima, Qwen Image, Krea 2)의 RMS_NORM_MUL_SILU를 test13의 커널로 실행합니다.</string>
+    <string name="dev_fast_load_off">가중치 고속 로드 끄기</string>
+    <string name="dev_fast_load_off_desc">LOCALDREAM_FAST_LOAD=0. HTP에 가중치를 텐서 하나씩 쓰고, Anima의 DiT 파일을 미리 읽지 않습니다.</string>
+    <string name="dev_profile_summary">프로파일: 합계만</string>
+    <string name="dev_profile_summary_desc">GGML_HEXAGON_PROFILE=4. 연산마다 한 줄씩이 아니라 단계(텍스트 인코더, DiT, VAE)별로 연산 종류별 합계 시간을 기록합니다. 로그가 짧아집니다.</string>
 </resources>

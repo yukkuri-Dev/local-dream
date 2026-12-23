@@ -16,6 +16,10 @@ object LogCapture {
     private const val MAX_BUFFER_BYTES = 2_000_000
     private const val TRIM_KEEP_BYTES = 1_000_000
 
+    // The start of a capture (device, settings, model loading) survives trimming.
+    private const val HEAD_KEEP_BYTES = 500_000
+    private const val TRIM_MARK = "\n[... log trimmed here: older lines were dropped ...]\n"
+
     private val lock = Any()
     private val buffer = StringBuilder()
     private var captureProcess: java.lang.Process? = null
@@ -51,8 +55,8 @@ object LogCapture {
                                     buffer.append(current).append('\n')
                                     if (buffer.length > MAX_BUFFER_BYTES) {
                                         val tail = buffer.substring(buffer.length - TRIM_KEEP_BYTES)
-                                        buffer.setLength(0)
-                                        buffer.append(tail)
+                                        buffer.setLength(HEAD_KEEP_BYTES)
+                                        buffer.append(TRIM_MARK).append(tail)
                                     }
                                 }
                             }
