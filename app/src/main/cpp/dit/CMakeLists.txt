@@ -113,6 +113,22 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-fast-load-ti
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-qwen21-fast.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-qwen21-fast.patch" "${SDCPP_DIR}")
 
+# Streamed models wait less for their weights: the next graph segment is filled on another thread while
+# the DSP computes, large tensors are read and repacked in parts by several threads, buffers just freed
+# stay mapped for the next one of the same size, large token tables are mapped, and idle storage reads
+# the text encoder (after loading) and the VAE (during the last step) ahead; all LOCALDREAM_FAST_STREAM
+# or _LOAD. A segment writes its result straight into the cache the next one reads. Unchanged prompts
+# reuse the text encoder's result (LOCALDREAM_FAST_COND). Qwen Image 2.1: every block is one DSP graph
+# (no I32 copies on the CPU in between), fewer copies in attention and patchify, no scaling around
+# ConvRot matmuls, CONCAT by whole rows.
+# Weights that are read only once go past the page cache, memory for them is allocated ahead, and those
+# of the last step are freed as soon as they were used, which lets the VAE load during that step.
+# The DSP does the steps between the ConvRot matmuls of a block in the matmuls themselves and hands
+# results over as packed F16: norm + modulation, SwiGLU, QK norm + RoPE and attention
+# (LOCALDREAM_FAST_FUSE, off: separate ops).
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-stream-ahead.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-stream-ahead.patch" "${SDCPP_DIR}")
+
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
