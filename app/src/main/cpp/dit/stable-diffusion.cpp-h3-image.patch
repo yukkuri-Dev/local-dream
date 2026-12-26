@@ -1,5 +1,5 @@
 diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
-index 8f9f226..07bcc6f 100644
+index 8f9f226..e51707f 100644
 --- a/src/conditioning/conditioner.hpp
 +++ b/src/conditioning/conditioner.hpp
 @@ -13,6 +13,7 @@
@@ -138,6 +138,16 @@ index 8f9f226..07bcc6f 100644
              prompt_attn_range                = {0, 0};
  
              if (llm->enable_vision) {
+@@ -2221,7 +2257,8 @@ struct LLMEmbedder : public Conditioner {
+                     }
+                 }
+             }
+-            prompt += conditioner_params.text;
++            // H3 has no text of its own around the prompt: an empty negative prompt would be a graph without tokens.
++            prompt += prompt.empty() && conditioner_params.text.empty() ? " " : conditioner_params.text;
+         } else if (sd_version_is_hunyuan_video(version)) {
+             prompt_template_encode_start_idx = 98;
+             out_layers                       = {26};
 diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
 index 7971005..26eb502 100644
 --- a/src/core/ggml_graph_cut.cpp
@@ -1160,10 +1170,10 @@ index c2fee7b..e19fbcd 100644
  struct MiniT2IDiffusionExtra {
 diff --git a/src/model/te/clipproj_connector.hpp b/src/model/te/clipproj_connector.hpp
 new file mode 100644
-index 0000000..b129fce
+index 0000000..4c20839
 --- /dev/null
 +++ b/src/model/te/clipproj_connector.hpp
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,144 @@
 +#ifndef __SD_MODEL_TE_CLIPPROJ_CONNECTOR_HPP__
 +#define __SD_MODEL_TE_CLIPPROJ_CONNECTOR_HPP__
 +
@@ -1302,7 +1312,8 @@ index 0000000..b129fce
 +            ggml_build_forward_expand(gf, model.forward(&runner_ctx, x));
 +            return gf;
 +        };
-+        return take_or_empty(GGMLRunner::compute(get_graph, n_threads, false));
++        // A text of one token would lose its length otherwise.
++        return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 2);
 +    }
 +};
 +
