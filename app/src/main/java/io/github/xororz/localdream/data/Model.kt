@@ -126,8 +126,8 @@ data class Model(
     val isCustom: Boolean = false,
     val isSdxl: Boolean = false,
     val isAnima: Boolean = false,
-    // DiT packages run by libdit_engine.so: "zimage", "klein", "qwen21", "krea2turbo"
-    // or "animadit" (Anima on the DiT engine; the QNN Anima package is isAnima).
+    // DiT packages run by libdit_engine.so: "zimage", "klein", "qwen21", "krea2turbo",
+    // "minimaxh3" or "animadit" (Anima on the DiT engine; the QNN Anima package is isAnima).
     val ditKind: String = "",
     // Files that make up a package downloaded file-by-file rather than as one
     // zip, as "<path under baseUrl>|<name on disk>" pairs. Used by the DiT
@@ -135,6 +135,11 @@ data class Model(
     // their parts are pulled straight from the repositories that publish them
     // instead of being rehosted.
     val packageFiles: List<String> = emptyList(),
+    // For models whose license limits where and how they may be used: the download only starts
+    // after the user has accepted licenseConsent.
+    val licenseNotice: String = "",
+    val licenseConsent: String = "",
+    val licenseUrl: String = "",
 ) {
     val isDit: Boolean get() = ditKind.isNotEmpty()
 
@@ -359,6 +364,20 @@ data class Model(
             "Osrivers/wan_2.1_vae.safetensors/resolve/main/wan_2.1_vae.safetensors|vae.safetensors",
         )
 
+        // Only on ConvRot devices: there is no smaller file than INT4 that newer ones
+        // could read. The engine converts the 16 bit part of the DiT on the first start.
+        val MINIMAX_H3_IMAGE_PACKAGE_FILES = listOf(
+            "toxicdog/MiniMax-H3-Image-INT4-ConvRot/resolve/main/diffusion_models/" +
+                "minimax_h3_image_pruned_int4_convrot.safetensors|${DitEngine.CONVROT_DIT}",
+            "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/main/" +
+                "Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf|llm.gguf",
+            "NicoLab28/ClipProj-MiniMax-H3/resolve/main/" +
+                "mmh3-8b-ClipProj-v3.1.safetensors|connectors.safetensors",
+            "Comfy-Org/MiniMax-H3-Image/resolve/main/vae/" +
+                "minimax_h3_image_vae_fp16.safetensors|vae.safetensors",
+            "Qwen/Qwen3-VL-8B-Instruct/resolve/main/tokenizer.json|tokenizer.json",
+        )
+
         // Anima turbo v1.2 on the DiT engine. sd.cpp recognises Anima from the
         // llm_adapter weights in the DiT file, so the package only needs the
         // usual dit/llm/vae/tokenizer layout. ConvRot devices (v73/v75) get the
@@ -448,6 +467,7 @@ data class Model(
             "qwen21" -> "QWEN_IMAGE_2_1"
             "krea2turbo" -> "KREA_2_TURBO"
             "animadit" -> "ANIMA_DIT"
+            "minimaxh3" -> "MINIMAX_H3"
             else -> ""
         }
 
@@ -713,6 +733,7 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createFlux3Model())
                 add(createQwenImage21Model())
                 add(createQwenImage21Model(turbo = true))
+                if (DitEngine.usesConvRotWeights()) add(createMiniMaxH3ImageModel())
                 add(createKrea2TurboModel())
                 // Only ConvRot devices have two weight sets; newer ones read the
                 // same bf16 file for both, so they get a single entry.
@@ -905,6 +926,40 @@ class ModelRepository private constructor(private val context: Context) {
             ),
             runOnCpu = false,
             ditKind = "krea2turbo",
+        )
+    }
+
+    private fun createMiniMaxH3ImageModel(): Model {
+        val id = "minimax_h3_image"
+        return Model(
+            id = id,
+            name = "MiniMax H3 Image",
+            description = context.getString(R.string.minimax_h3_image_description),
+            baseUrl = baseUrl,
+            packageFiles = Model.MINIMAX_H3_IMAGE_PACKAGE_FILES,
+            licenseNotice = context.getString(R.string.minimax_h3_image_license_notice),
+            licenseConsent = context.getString(R.string.minimax_h3_image_license_consent),
+            licenseUrl = "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE",
+            generationSize = 1024,
+            approximateSize = "17.4GB",
+            isDownloaded = Model.isDitPackageDownloaded(
+                context,
+                id,
+                "minimaxh3",
+                Model.MINIMAX_H3_IMAGE_PACKAGE_FILES,
+            ),
+            codeDefaults = ModelConfig(
+                prompt = "A red ceramic mug on a wooden desk by the window, snowy mountains outside, " +
+                    "soft morning light, a small paper card with the words \"MiniMax H3\"",
+                negativePrompt = "",
+                // The output layer has a part for each of the six steps it was distilled to.
+                steps = 6f,
+                cfg = 1f,
+                scheduler = "euler",
+                denoiseStrength = 1f,
+            ),
+            runOnCpu = false,
+            ditKind = "minimaxh3",
         )
     }
 
@@ -1325,7 +1380,7 @@ class ModelRepository private constructor(private val context: Context) {
             // DiT
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
-            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
+            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq", "minimax_h3_image",
         )
 
         // Case-sensitive like app storage (ext4). Pass ignoreCase where the

@@ -25,7 +25,8 @@ class PipelineDit : public Pipeline {
   PipelineDit(TextEncoder &text_encoder, const std::string &model_dir,
               std::string engine_path, std::string diffusion_model_path,
               std::string llm_path, std::string llm_vision_path,
-              std::string vae_path, dit_model_kind kind, std::string backend,
+              std::string vae_path, std::string connectors_path,
+              dit_model_kind kind, std::string backend,
               std::string params_backend, int n_threads, int vae_tile_size,
               bool img2img_enabled)
       : Pipeline(text_encoder, model_dir, /*sdxl=*/false, /*use_v_pred=*/false),
@@ -34,6 +35,7 @@ class PipelineDit : public Pipeline {
         llm_path_(std::move(llm_path)),
         llm_vision_path_(std::move(llm_vision_path)),
         vae_path_(std::move(vae_path)),
+        connectors_path_(std::move(connectors_path)),
         kind_(kind),
         backend_(std::move(backend)),
         params_backend_(std::move(params_backend)),
@@ -72,6 +74,8 @@ class PipelineDit : public Pipeline {
     params.llm_vision_path =
         llm_vision_path_.empty() ? nullptr : llm_vision_path_.c_str();
     params.vae_path = vae_path_.c_str();
+    params.connectors_path =
+        connectors_path_.empty() ? nullptr : connectors_path_.c_str();
     params.backend = backend_.c_str();
     params.params_backend = params_backend_.c_str();
     params.n_threads = n_threads_;
@@ -454,6 +458,7 @@ class PipelineDit : public Pipeline {
   const std::string llm_path_;
   const std::string llm_vision_path_;
   const std::string vae_path_;
+  const std::string connectors_path_;
   const dit_model_kind kind_;
   const std::string backend_;
   const std::string params_backend_;

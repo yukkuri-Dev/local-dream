@@ -453,6 +453,10 @@
     <string name="qwen_image_2_1_description">FP8 DiT with Qwen3-VL-8B, 20 steps.</string>
     <string name="qwen_image_2_1_turbo_description">FP8 DiT with Qwen3-VL-8B, 8 steps.</string>
     <string name="krea_2_turbo_description">12B DiT, 8 steps.</string>
+    <string name="minimax_h3_image_description">Experimental. 20B INT4 DiT with Qwen3-VL-8B, 6 steps. Needs 0.4GB more after the first start. Not for use in the EU, the UK, South Korea or the USA.</string>
+    <string name="minimax_h3_image_license_notice">Support for this model is experimental. It is under the MiniMax-H3-Image Community License, which does not cover the European Union, the United Kingdom, South Korea and the United States.</string>
+    <string name="minimax_h3_image_license_consent">I will not use this model or images made with it in the EU, the UK, South Korea or the USA, and I will follow the use restrictions in Section V and Exhibit A of the license.</string>
+    <string name="read_license">Read the full license</string>
     <string name="anima_turbo_description">2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
     <string name="anima_turbo_gptaq_description">Higher quality. INT4 (GPTAQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
     <string name="anima_turbo_gptq_description">Stable. INT4 (GPTQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>

@@ -443,6 +443,10 @@
     <string name="qwen_image_2_1_description">FP8 DiT + Qwen3-VL-8B、20 ステップ。</string>
     <string name="qwen_image_2_1_turbo_description">FP8 DiT + Qwen3-VL-8B、8 ステップ。</string>
     <string name="krea_2_turbo_description">12B DiT、8 ステップ。</string>
+    <string name="minimax_h3_image_description">試験的な対応。INT4 の 20B DiT + Qwen3-VL-8B、6 ステップ。初回起動後にさらに 0.4GB 使用。EU・英国・韓国・米国では利用できません。</string>
+    <string name="minimax_h3_image_license_notice">このモデルへの対応は試験的なものです。MiniMax-H3-Image Community License が適用され、EU・英国・韓国・米国はライセンスの対象外です。</string>
+    <string name="minimax_h3_image_license_consent">EU・英国・韓国・米国では、このモデルも生成した画像も利用しません。ライセンス第V条と Exhibit A の利用制限に従います。</string>
+    <string name="read_license">ライセンス全文を読む</string>
     <string name="anima_turbo_description">2B のアニメ向け DiT + Qwen3 0.6B、8 ステップ。非商用ライセンス。</string>
     <string name="anima_turbo_gptaq_description">クオリティー高め。INT4 (GPTAQ) の 2B アニメ向け DiT + Qwen3 0.6B、8 ステップ。非商用ライセンス。</string>
     <string name="anima_turbo_gptq_description">安定。INT4 (GPTQ) の 2B アニメ向け DiT + Qwen3 0.6B、8 ステップ。非商用ライセンス。</string>

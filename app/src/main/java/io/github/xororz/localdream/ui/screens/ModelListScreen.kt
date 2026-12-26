@@ -856,14 +856,58 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 },
             )
         } else {
+            // Some licenses have to be accepted first. Asked again for every download.
+            val needsConsent = model.licenseConsent.isNotEmpty()
+            var licenseAccepted by remember(model.id) { mutableStateOf(false) }
             AlertDialog(
                 onDismissRequest = { showDownloadConfirm = null },
                 title = { Text(stringResource(R.string.download_model)) },
                 text = {
-                    Text(stringResource(R.string.download_model_hint, model.name))
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(stringResource(R.string.download_model_hint, model.name))
+                        if (needsConsent) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(model.licenseNotice)
+                            val readLicense = stringResource(R.string.read_license)
+                            Text(
+                                buildAnnotatedString {
+                                    withLink(
+                                        LinkAnnotation.Url(
+                                            url = model.licenseUrl,
+                                            styles = TextLinkStyles(
+                                                style = SpanStyle(
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    textDecoration = TextDecoration.Underline,
+                                                ),
+                                            ),
+                                        ),
+                                    ) {
+                                        append(readLicense)
+                                    }
+                                },
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = licenseAccepted,
+                                        role = Role.Checkbox,
+                                        onValueChange = { licenseAccepted = it },
+                                    )
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked = licenseAccepted, onCheckedChange = null)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(model.licenseConsent)
+                            }
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(
+                        enabled = !needsConsent || licenseAccepted,
                         onClick = {
                             showDownloadConfirm = null
                             downloadingModel = model
@@ -871,7 +915,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                             model.startDownload(context)
                         },
                     ) {
-                        Text(stringResource(R.string.confirm))
+                        Text(stringResource(if (needsConsent) R.string.download else R.string.confirm))
                     }
                 },
                 dismissButton = {

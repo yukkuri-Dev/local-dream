@@ -1,0 +1,1090 @@
+diff --git a/include/ggml.h b/include/ggml.h
+index 70f303f..d106ff5 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -1444,6 +1444,10 @@ extern "C" {
+     // another order of operations, so results may differ in rounding. Off by default.
+     GGML_API void ggml_qknorm_rope_set_fast(struct ggml_tensor * a, bool fast);
+ 
++    // Pair elements (i, i + d/4) inside each half of the head instead: theta holds the d/4 pairs of the first
++    // half, then those of the second one. For a ggml_qknorm_rope_ext() op with rotate_half.
++    GGML_API void ggml_qknorm_rope_set_quarters(struct ggml_tensor * a);
++
+     // group normalize along ne0*ne1*n_groups
+     // used in stable-diffusion
+     GGML_API struct ggml_tensor * ggml_group_norm(
+@@ -1530,6 +1534,18 @@ extern "C" {
+             struct ggml_tensor  * shift1,
+             float                 eps);
+ 
++    // x / rms(x) * factor + shift, with factor0 and shift0 for the first split rows and the others for the rest. There
++    // is no kernel for this op itself: it is only for ggml_mul_mat_convrot_fuse_norm().
++    GGML_API struct ggml_tensor * ggml_rms_norm_modulate(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * factor0,
++            struct ggml_tensor  * shift0,
++            int64_t               split,
++            struct ggml_tensor  * factor1,
++            struct ggml_tensor  * shift1,
++            float                 eps);
++
+     // l2 normalize along rows
+     // used in rwkv v7
+     GGML_API struct ggml_tensor * ggml_l2_norm(
+@@ -1621,19 +1637,24 @@ extern "C" {
+     // Further steps that ggml_mul_mat_convrot() can do on the way (Hexagon only). op_params, as integers:
+     //   0 group size, 1 activation (1 GELU, 2 SwiGLU), 2 packed result, 3 packed activation, 4 rows
+     //   8 GGML_CONVROT_* flags, 9 split of the norm, 10 its epsilon (float), 11 number of weights,
+-    //   12 epsilon of the norm of q and k (float)
++    //   12 epsilon of the norm of q and k (float), 13 see ggml_mul_mat_convrot_shrink()
+     // Sources: 0 weight, 1 activation, 2 weight scale, 3 tail of the activation or first scale of the modulation,
+     //   4-7 second and third weight with their scales, 8 second scale of the modulation, 9 its shift,
+-    //   10 angles of the RoPE, 11 and 12 weights of the norms of q and k
++    //   10 angles of the RoPE, 11 and 12 weights of the norms of q and k, 13 second shift of the modulation
+     enum {
+         GGML_CONVROT_NORM_MODULATE = 1,
+         GGML_CONVROT_QKV           = 2,
++        GGML_CONVROT_NORM_RMS      = 4,  // with NORM_MODULATE: see ggml_rms_norm_modulate()
+     };
+ 
+     // If the activation of a is the result of ggml_norm_modulate(), let a do that itself. zero_shift: leave the shift out.
+     // Returns whether that is possible. a must not have been used yet.
+     GGML_API bool ggml_mul_mat_convrot_fuse_norm(struct ggml_tensor * a, bool zero_shift);
+ 
++    // The packed result of a, for the branch of a ggml_gated_residual(), is F16. Divide it by another 2^log2 on the way,
++    // for models with values beyond that range. Call this before the ggml_gated_residual(), which multiplies again.
++    GGML_API void ggml_mul_mat_convrot_shrink(struct ggml_tensor * a, int log2);
++
+     // a: q, k and v as the result of ggml_mul_mat_convrot_planes() or side by side from a single ggml_mul_mat_convrot(),
+     // with heads of 128 columns. Applies ggml_qknorm_rope_ext() without rotate_half to q and k. The result [n, rows, 3]
+     // is F16 in a layout for ggml_flash_attn_convrot(), the only op that can use it.
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 8a5d705..134001f 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -6614,6 +6614,9 @@ static bool ggml_hexagon_supported_qknorm_rope(const struct ggml_tensor * op) {
+     }
+ 
+     const int64_t head_dim = src->ne[0];
++    if (ggml_get_op_params_i32(op, 1) == 2 && head_dim != 64) {
++        return false;  // pairs a quarter apart: heads of two vectors only
++    }
+     return head_dim > 0 && head_dim <= 256 && head_dim % 64 == 0 &&
+            src->ne[1] > 0 && src->ne[2] > 0 && src->ne[3] > 0 &&
+            ggml_nelements(weight) == head_dim &&
+@@ -6773,6 +6776,9 @@ static bool ggml_hexagon_supported_modulation(const struct ggml_tensor * op) {
+     } else {
+         const ggml_tensor * scale1 = op->src[3];
+         const ggml_tensor * shift1 = op->src[4];
++        if (op->op == GGML_OP_NORM_MODULATE && ggml_get_op_params_i32(op, 1) != 1) {
++            return false;  // ggml_rms_norm_modulate()
++        }
+         if ((scale1 == nullptr) != (shift1 == nullptr)) {
+             return false;
+         }
+@@ -7896,7 +7902,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+             // the steps read these with aligned vectors
+             const int flags = ggml_get_op_params_i32(op, 8);
+             if (flags & GGML_CONVROT_NORM_MODULATE) {
+-                for (int i : { 3, 8, 9 }) {
++                for (int i : { 3, 8, 9, 13 }) {
+                     supp = supp && (!op->src[i] || (op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]) &&
+                                                     ggml_nelements(op->src[i]) == op->src[1]->ne[0]));
+                 }
+diff --git a/src/ggml-hexagon/htp/concat-ops.c b/src/ggml-hexagon/htp/concat-ops.c
+index 280d376..3f29765 100644
+--- a/src/ggml-hexagon/htp/concat-ops.c
++++ b/src/ggml-hexagon/htp/concat-ops.c
+@@ -272,7 +272,8 @@ static void concat_rows(unsigned int nth, unsigned int ith, void * data) {
+             src = src1;
+         }
+         const uint8_t * src_ptr = (const uint8_t *) src->data + i[3] * src->nb[3] + i[2] * src->nb[2] + i[1] * src->nb[1];
+-        if (r + 1 < end_row && bytes0 < 65536) {
++        // Not behind the last row of src: a prefetch that starts outside of the mapping is a fault.
++        if (r + 1 < end_row && i[1] + 1 < src->ne[1] && bytes0 < 65536) {
+             hex_l2fetch(src_ptr + src->nb[1], bytes0, bytes0, 1);
+         }
+         if (type_size == 4) {
+diff --git a/src/ggml-hexagon/htp/conv2d-ops.c b/src/ggml-hexagon/htp/conv2d-ops.c
+index 55a1cbb..35c5047 100644
+--- a/src/ggml-hexagon/htp/conv2d-ops.c
++++ b/src/ggml-hexagon/htp/conv2d-ops.c
+@@ -101,6 +101,22 @@ static inline void conv2d_upscale2_row_f16(__fp16 * dst, const __fp16 * src,
+     }
+ }
+ 
++// A load or store in DDR can take a TLB miss, and a qf32 value that is live in a
++// register then does not always survive it (seen on v75 when all hardware
++// threads are busy: one vector of the output is wrong). Memory access and
++// arithmetic are therefore kept apart: load, conv2d_fence_*(), compute, fence, store.
++static inline void conv2d_fence(void) {
++    asm volatile("" ::: "memory");
++}
++
++static inline void conv2d_fence_2(HVX_Vector * a, HVX_Vector * b) {
++    asm volatile("" : "+v"(*a), "+v"(*b) :: "memory");
++}
++
++static inline void conv2d_fence_3(HVX_Vector * a, HVX_Vector * b, HVX_Vector * c) {
++    asm volatile("" : "+v"(*a), "+v"(*b), "+v"(*c) :: "memory");
++}
++
+ static void conv2d_push_halo_group(
+         const struct conv2d_prepare_state * st,
+         dma_queue * q,
+@@ -256,9 +272,16 @@ static void conv2d_prepare_upscale_group_direct(
+     const uint32_t n_pairs = st->group_channels / 2;
+     const uint32_t x_parity = (uint32_t) st->sx0 & 1u;
+ 
++    const uint32_t iy_first = (uint32_t) st->sy0 / 2u;
++    const uint32_t iy_count = (uint32_t) (st->sy0 + (int32_t) st->halo_h - 1) / 2u - iy_first + 1u;
++    const uint32_t row_bytes = (st->x_tiles * (HTP_CONV2D_TILE_W / 2u) + 2u) * sizeof(float);
+     for (uint32_t cp = 0; cp < n_pairs; ++cp) {
+         const uint32_t c0 = channel_first + 2 * cp;
+         const uint32_t c1 = c0 + 1;
++        for (uint32_t c = cp == 0 ? c0 : c0 + 2; c < c0 + 4 && c < channel_first + st->group_channels; ++c) {
++            hex_l2fetch(st->src + ((size_t) c * st->src_h + iy_first) * st->src_w + (uint32_t) st->sx0 / 2u,
++                        row_bytes, st->src_w * sizeof(float), iy_count);
++        }
+         for (uint32_t sy = 0; sy < st->halo_h; ++sy) {
+             const uint32_t iy = (uint32_t) (st->sy0 + (int32_t) sy) / 2u;
+             const float * row0 = st->src + ((size_t) c0 * st->src_h + iy) * st->src_w;
+@@ -266,8 +289,9 @@ static void conv2d_prepare_upscale_group_direct(
+             for (uint32_t tx = 0; tx < st->x_tiles; ++tx) {
+                 const uint32_t logical_x = (uint32_t) st->sx0 + tx * HTP_CONV2D_TILE_W;
+                 const uint32_t ix = logical_x / 2u;
+-                const HVX_Vector in0 = hvx_vmemu(row0 + ix);
+-                const HVX_Vector in1 = hvx_vmemu(row1 + ix);
++                HVX_Vector in0 = hvx_vmemu(row0 + ix);
++                HVX_Vector in1 = hvx_vmemu(row1 + ix);
++                conv2d_fence_2(&in0, &in1);
+                 const HVX_VectorPair dup0 = Q6_W_vshuff_VVR(in0, in0, -4);
+                 const HVX_VectorPair dup1 = Q6_W_vshuff_VVR(in1, in1, -4);
+                 HVX_Vector x00 = conv2d_upscale2_shift(
+@@ -287,6 +311,7 @@ static void conv2d_prepare_upscale_group_direct(
+                     hvx_vec_f32_to_f16_shuff(x00, x01),
+                     hvx_vec_f32_to_f16_shuff(x10, x11),
+                     hvx_vec_f32_to_f16_shuff(x20, x21));
++                conv2d_fence();
+             }
+         }
+     }
+@@ -572,20 +597,39 @@ static inline struct conv2d_store_state conv2d_make_store_state(
+     };
+ }
+ 
+-static inline HVX_Vector conv2d_dup_up_residual(
++// First source value of a row of the doubled residual (x = 0 is column x0).
++static inline const float * conv2d_dup_up_row(
+         const struct conv2d_store_state * st,
+         uint32_t channel,
+-        uint32_t y,
+-        uint32_t x) {
++        uint32_t y) {
+     const uint32_t global_channel = st->channel_offset + channel;
+     const uint32_t source_channel = st->residual_factor_t == 2
+         ? global_channel * st->residual_channel_ratio + st->residual_channel_ratio - 1u
+         : global_channel * 2u + (y & 1u);
+-    const float * src = st->residual +
+-        ((size_t) source_channel * st->residual_h + y / 2u) * st->residual_w + x / 2u;
+-    const HVX_Vector input = hvx_vmemu(src);
++    return st->residual +
++        ((size_t) source_channel * st->residual_h + y / 2u) * st->residual_w + st->x0 / 2u;
++}
++
++// Two output tiles share one vector of the source, so read that vector for
++// both: reading at the start of the second half would touch the next line.
++static inline HVX_Vector conv2d_dup_up_residual(const float * row, uint32_t tx) {
++    const HVX_Vector input = hvx_vmemu(row + (tx & ~1u) * (HTP_CONV2D_TILE_W / 2u));
+     const HVX_VectorPair duplicated = Q6_W_vshuff_VVR(input, input, -4);
+-    return Q6_V_lo_W(duplicated);
++    return (tx & 1u) ? Q6_V_hi_W(duplicated) : Q6_V_lo_W(duplicated);
++}
++
++// Bring the source of n_rows output rows of one channel into the L2 cache.
++static inline void conv2d_dup_up_prefetch(
++        const struct conv2d_store_state * st,
++        uint32_t channel,
++        uint32_t y,
++        uint32_t n_rows) {
++    const uint32_t n_planes = st->residual_factor_t == 2 ? 1u : 2u;
++    for (uint32_t i = 0; i < n_planes && i < n_rows; ++i) {
++        hex_l2fetch(conv2d_dup_up_row(st, channel, y + i),
++                    (st->valid_w + 1u) / 2u * sizeof(float),
++                    st->residual_w * sizeof(float), (n_rows - i + 1u) / 2u);
++    }
+ }
+ 
+ static void conv2d_store_output_f16_worker(unsigned int nth, unsigned int ith, void * data) {
+@@ -706,7 +750,20 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+                                 st->ow * sizeof(float), rows);
+                 }
+             }
++            if (dup_up_residual) {
++                // this pair, unless the one before has asked for it, and the next
++                for (uint32_t c = pair == pair_first ? channel : channel + 2u;
++                     c < hex_smin(channel + 4u, hex_smin(2u * pair_last, st->oc)); ++c) {
++                    conv2d_dup_up_prefetch(st, c, st->y0, st->tile_h);
++                }
++            }
+             for (uint32_t oy = 0; oy < st->tile_h; ++oy) {
++                const float * dup0 = NULL;
++                const float * dup1 = NULL;
++                if (dup_up_residual) {
++                    dup0 = conv2d_dup_up_row(st, channel, st->y0 + oy);
++                    dup1 = conv2d_dup_up_row(st, channel + 1u, st->y0 + oy);
++                }
+                 if (residual0 && (oy & 3u) == 0 && oy + 4u < st->tile_h) {
+                     const uint32_t rows = hex_smin(st->tile_h - oy - 4u, 4u);
+                     hex_l2fetch(residual0 + (size_t) (oy + 4u) * st->ow,
+@@ -721,40 +778,44 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+                         st->valid_w - tx * HTP_CONV2D_TILE_W,
+                         HTP_CONV2D_TILE_W);
+                     const uint32_t mt = oy * st->x_tiles + tx;
+-                    const HVX_Vector * tile = (const HVX_Vector *)
++                    HVX_Vector t = ((const HVX_Vector *)
+                         (st->c + ((size_t) nt * st->m_tiles + mt) *
+-                         HTP_MM_HMX_TILE_N_ELMS);
+-                    const HVX_VectorPair rows = hvx_vec_f16_to_f32_shuff(tile[rp]);
++                         HTP_MM_HMX_TILE_N_ELMS))[rp];
+                     float * dst = st->dst + ((size_t) channel * st->oh + st->y0 + oy) *
+                                   st->ow + st->x0 + tx * HTP_CONV2D_TILE_W;
+-                    HVX_Vector row0 = hvx_vec_add_f32_f32(Q6_V_lo_W(rows), bias0);
++                    float * dst1 = dst + plane;
++                    const bool two = channel + 1 < st->oc;
++
++                    HVX_Vector res0 = zero;
++                    HVX_Vector res1 = zero;
+                     if (dup_up_residual) {
+-                        row0 = hvx_vec_add_f32_f32(
+-                            row0, conv2d_dup_up_residual(
+-                                st, channel, st->y0 + oy,
+-                                st->x0 + tx * HTP_CONV2D_TILE_W));
++                        res0 = conv2d_dup_up_residual(dup0, tx);
++                        if (two) {
++                            res1 = conv2d_dup_up_residual(dup1, tx);
++                        }
+                     } else if (direct_residual) {
+-                        row0 = hvx_vec_add_f32_f32(
+-                            row0, hvx_vmemu(st->residual + (dst - st->dst)));
++                        res0 = hvx_vmemu(st->residual + (dst - st->dst));
++                        if (two) {
++                            res1 = hvx_vmemu(st->residual + (dst1 - st->dst));
++                        }
+                     }
++                    conv2d_fence_3(&t, &res0, &res1);
++                    const HVX_VectorPair rows = hvx_vec_f16_to_f32_shuff(t);
++                    HVX_Vector row0 = hvx_vec_add_f32_f32(Q6_V_lo_W(rows), bias0);
++                    HVX_Vector row1 = hvx_vec_add_f32_f32(Q6_V_hi_W(rows), bias1);
++                    if (dup_up_residual || direct_residual) {
++                        row0 = hvx_vec_add_f32_f32(row0, res0);
++                        row1 = hvx_vec_add_f32_f32(row1, res1);
++                    }
++                    conv2d_fence_2(&row0, &row1);
++
+                     if (valid_count == HTP_CONV2D_TILE_W &&
+                         ((uintptr_t) dst & 127u) == 0) {
+                         Q6_vmem_QRIV_nt(all, (HVX_Vector *) dst, row0);
+                     } else {
+                         hvx_vec_store_u(dst, valid_count * sizeof(float), row0);
+                     }
+-                    if (channel + 1 < st->oc) {
+-                        float * dst1 = dst + (size_t) st->oh * st->ow;
+-                        HVX_Vector row1 = hvx_vec_add_f32_f32(Q6_V_hi_W(rows), bias1);
+-                        if (dup_up_residual) {
+-                            row1 = hvx_vec_add_f32_f32(
+-                                row1, conv2d_dup_up_residual(
+-                                    st, channel + 1u, st->y0 + oy,
+-                                    st->x0 + tx * HTP_CONV2D_TILE_W));
+-                        } else if (direct_residual) {
+-                            row1 = hvx_vec_add_f32_f32(
+-                                row1, hvx_vmemu(st->residual + (dst1 - st->dst)));
+-                        }
++                    if (two) {
+                         if (valid_count == HTP_CONV2D_TILE_W &&
+                             ((uintptr_t) dst1 & 127u) == 0) {
+                             Q6_vmem_QRIV_nt(all, (HVX_Vector *) dst1, row1);
+diff --git a/src/ggml-hexagon/htp/hmx-w4a8-activation.h b/src/ggml-hexagon/htp/hmx-w4a8-activation.h
+index 8dd06bd..ff24649 100644
+--- a/src/ggml-hexagon/htp/hmx-w4a8-activation.h
++++ b/src/ggml-hexagon/htp/hmx-w4a8-activation.h
+@@ -26,9 +26,10 @@ struct w4a8_activations {
+     uint32_t load_groups;   // to load in one step
+     HVX_Vector *rotated;    // a group for each worker
+     // Layer norm without weights followed by y*(1+scale) + shift, as F16 with the two halves of each word alike.
+-    // There are two sets of factors, the second one for the rows from split on, counted from the first one of src.
++    // There are two sets of these, the second one for the rows from split on, counted from the first one of src.
+     const HVX_Vector *mod_factor[2];  // 1+scale, or NULL: take the rows as they are
+-    const HVX_Vector *mod_shift;      // times NORM_SCALE, or NULL
++    const HVX_Vector *mod_shift[2];   // times NORM_SCALE, or NULL
++    bool rms;                         // an RMS norm instead
+     uint32_t split;
+     float epsilon;
+ };
+@@ -396,6 +397,32 @@ static inline void norm_factors(const HVX_Vector *x, uint32_t n, float epsilon,
+     *b = f16_splat_pair(offset[0], offset[1]);
+ }
+ 
++// The same for an RMS norm, where b is zero. epsilon is already times the squares of the scales of the two rows.
++static inline void rms_norm_factors(const HVX_Vector *x, uint32_t n, const float epsilon[2], HVX_Vector *a, HVX_Vector *b) {
++    HVX_Vector square0 = Q6_V_vzero(), square1 = Q6_V_vzero();
++    for (uint32_t i = 0; i < n; ++i) {
++        const HVX_VectorPair q = f32x_mul_hh(x[2*i], x[2*i]);
++        square0 = f32x_add_xx(square0, Q6_V_lo_W(q));
++        square1 = f32x_add_xx(square1, Q6_V_hi_W(q));
++    }
++    const float sum0 = hvx_vec_get_f32(hvx_vec_reduce_sum_f32(f32x_to_f32(square0)));
++    const float sum1 = hvx_vec_get_f32(hvx_vec_reduce_sum_f32(f32x_to_f32(square1)));
++    *a = f16_splat_pair(NORM_SCALE / sqrtf(sum0 / (n*32) + epsilon[0]), NORM_SCALE / sqrtf(sum1 / (n*32) + epsilon[1]));
++    *b = Q6_V_vzero();
++}
++
++// The power of two that brings the largest value of an F32 row to [32, 64). Some rows of a model can have values that are
++// thousands of times larger than those of the others, so that no scale would do for all of them as F16.
++static inline float row_input_scale(const HVX_Vector *x, uint32_t n) {
++    const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff);
++    HVX_Vector largest = Q6_V_vzero();
++    for (uint32_t i = 0; i < n; ++i) {
++        largest = Q6_Vw_vmax_VwVw(largest, Q6_V_vand_VV(x[i], magnitude));
++    }
++    const int exponent = (hvx_vec_get_i32(hvx_vec_reduce_max_i32(largest)) >> 23) - 127;
++    return ldexpf(1.0f, exponent < -20 ? 25 : 5 - exponent);
++}
++
+ static inline __attribute__((always_inline)) HVX_Vector norm_modulate_block(
+         const HVX_Vector *x, HVX_Vector *out, HVX_Vector max_abs, HVX_Vector a, HVX_Vector b,
+         const struct w4a8_activations *p, uint32_t column, unsigned set0, unsigned set1) {
+@@ -409,8 +436,12 @@ static inline __attribute__((always_inline)) HVX_Vector norm_modulate_block(
+             factor = Q6_V_vmux_QVV(second, p->mod_factor[set1][column + j], factor);
+         }
+         y = f16x_mul_xh(y, factor);
+-        if (p->mod_shift) {
+-            y = f16x_add_xh(y, p->mod_shift[column + j]);
++        if (p->mod_shift[0]) {
++            HVX_Vector shift = p->mod_shift[set0][column + j];
++            if (set0 != set1) {
++                shift = Q6_V_vmux_QVV(second, p->mod_shift[set1][column + j], shift);
++            }
++            y = f16x_add_xh(y, shift);
+         }
+         v[j] = y;
+     }
+@@ -444,13 +475,29 @@ static void prepare_w4a8_activations_norm(unsigned int nth, unsigned int ith, vo
+         for (uint32_t r = valid; r < 4; ++r) {
+             memset(rows + r*vectors, 0, vectors*sizeof(HVX_Vector));
+         }
+-        for (uint32_t i = 0; i < vectors; ++i) {
+-            halves[2*i] = f16_from_f32_mul(rows[i], rows[i + 2*vectors], scale);
+-            halves[2*i + 1] = f16_from_f32_mul(rows[i + vectors], rows[i + 3*vectors], scale);
+-        }
+         HVX_Vector a02, b02, a13, b13;
+-        norm_factors(halves, vectors, p->epsilon, &a02, &b02);
+-        norm_factors(halves + 1, vectors, p->epsilon, &a13, &b13);
++        if (p->rms) {
++            HVX_Vector s[4];
++            float epsilon[2][2];
++            for (unsigned r = 0; r < 4; ++r) {
++                const float factor = row_input_scale(rows + r*vectors, vectors);
++                s[r] = hvx_vec_splat_f32(factor);
++                epsilon[r & 1][r >> 1] = p->epsilon*factor*factor;
++            }
++            for (uint32_t i = 0; i < vectors; ++i) {
++                halves[2*i] = f16_from_f32_mul2(rows[i], s[0], rows[i + 2*vectors], s[2]);
++                halves[2*i + 1] = f16_from_f32_mul2(rows[i + vectors], s[1], rows[i + 3*vectors], s[3]);
++            }
++            rms_norm_factors(halves, vectors, epsilon[0], &a02, &b02);
++            rms_norm_factors(halves + 1, vectors, epsilon[1], &a13, &b13);
++        } else {
++            for (uint32_t i = 0; i < vectors; ++i) {
++                halves[2*i] = f16_from_f32_mul(rows[i], rows[i + 2*vectors], scale);
++                halves[2*i + 1] = f16_from_f32_mul(rows[i + vectors], rows[i + 3*vectors], scale);
++            }
++            norm_factors(halves, vectors, p->epsilon, &a02, &b02);
++            norm_factors(halves + 1, vectors, p->epsilon, &a13, &b13);
++        }
+         unsigned set[4];
+         for (unsigned r = 0; r < 4; ++r) {
+             set[r] = group*4 + r >= p->split;
+diff --git a/src/ggml-hexagon/htp/hmx-w4a8-gemm.c b/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
+index b9502ef..893e02e 100644
+--- a/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
++++ b/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
+@@ -116,12 +116,18 @@ static inline HVX_Vector scale_value(HVX_Vector value, HVX_Vector scale,
+     return hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+ }
+ 
++static inline __attribute__((always_inline)) void read_slices(HVX_Vector *slices, const uint8_t *v) {
++    #pragma unroll
++    for (unsigned i = 0; i < NSLICES; ++i) {
++        slices[i] = *(const HVX_Vector *)(v + i*SLICE_BYTES);
++    }
++}
++
+ // 32 columns of four rows, from the three byte slices. They become the upper bytes of 32-bit words, where the
+ // topmost one brings its sign along.
+-static inline __attribute__((always_inline)) void read_words(HVX_Vector *rows, const uint8_t *v) {
+-    const HVX_VectorPair lo = Q6_Wb_vshuffoe_VbVb(*(const HVX_Vector *)v, Q6_V_vzero());
+-    const HVX_VectorPair hi = Q6_Wb_vshuffoe_VbVb(*(const HVX_Vector *)(v+2*SLICE_BYTES),
+-                                                  *(const HVX_Vector *)(v+SLICE_BYTES));
++static inline __attribute__((always_inline)) void slices_to_words(HVX_Vector *rows, const HVX_Vector *slices) {
++    const HVX_VectorPair lo = Q6_Wb_vshuffoe_VbVb(slices[0], Q6_V_vzero());
++    const HVX_VectorPair hi = Q6_Wb_vshuffoe_VbVb(slices[2], slices[1]);
+     const HVX_VectorPair even = Q6_Wh_vshuffoe_VhVh(Q6_V_lo_W(hi), Q6_V_lo_W(lo));
+     const HVX_VectorPair odd = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(hi), Q6_V_hi_W(lo));
+     rows[0] = Q6_V_lo_W(even);
+@@ -153,17 +159,25 @@ static inline __attribute__((always_inline)) void write_panel_swiglu_impl(
+         }
+         for (uint32_t c = 0; c < 2*half; ++c) {
+             const uint8_t *v = tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2;
+-            HVX_Vector gate[4], value[4], left[2], right[2], y[4];
+-            read_words(gate, v);
+-            read_words(value, v + half*TILE_BYTES);
+-            swiglu_four_rows(left, right, gate, value,
+-                             *(const HVX_Vector *)(p->scales + c*32), *(const HVX_Vector *)(p->correction + c*32),
+-                             *(const HVX_Vector *)(p->scales + p->second + c*32),
+-                             *(const HVX_Vector *)(p->correction + p->second + c*32), row_scale, packed ? PACKED_GATE_LOG2 : 0, table0, table1);
++            const HVX_Vector scale0 = *(const HVX_Vector *)(p->scales + c*32);
++            const HVX_Vector scale1 = *(const HVX_Vector *)(p->scales + p->second + c*32);
++            const HVX_Vector correction0 = *(const HVX_Vector *)(p->correction + c*32);
++            const HVX_Vector correction1 = *(const HVX_Vector *)(p->correction + p->second + c*32);
++            HVX_Vector slices[2*NSLICES], gate[4], value[4], left[2], right[2], y[4];
++            read_slices(slices, v);
++            read_slices(slices + NSLICES, v + half*TILE_BYTES);
++            hvx_fence_6(slices);
++            slices_to_words(gate, slices);
++            slices_to_words(value, slices + NSLICES);
++            swiglu_four_rows(left, right, gate, value, scale0, correction0, scale1, correction1, row_scale,
++                             packed ? PACKED_GATE_LOG2 : 0, table0, table1);
+             if (packed) {
+                 HVX_Vector *out = (HVX_Vector *)p->dst + (size_t)r*PACKED_VECTORS + 2*c;
+-                out[0] = f16x_to_f16(f16x_mul_xx(left[0], right[0]));
+-                out[1] = f16x_to_f16(f16x_mul_xx(left[1], right[1]));
++                y[0] = f16x_to_f16(f16x_mul_xx(left[0], right[0]));
++                y[1] = f16x_to_f16(f16x_mul_xx(left[1], right[1]));
++                hvx_fence_2(y);
++                out[0] = y[0];
++                out[1] = y[1];
+                 continue;
+             }
+             #pragma unroll
+@@ -172,6 +186,7 @@ static inline __attribute__((always_inline)) void write_panel_swiglu_impl(
+                 y[i] = Q6_V_lo_W(w);
+                 y[i+2] = Q6_V_hi_W(w);
+             }
++            hvx_fence_4(y);
+             float *dst = p->dst + (size_t)r*4*p->ld + c*32;
+             for (unsigned i = 0; i < valid; ++i) {
+                 *(HVX_Vector *)(dst + i*p->ld) = y[i];
+@@ -203,31 +218,46 @@ static inline __attribute__((always_inline)) void write_panel_impl(
+         for (unsigned i = 0; i < 4; ++i) {
+             row_scale[i] = hvx_vec_splat_f32(p->row_scales[r*4 + i]);
+         }
+-        for (uint32_t c = 0; c < cols; ++c) {
+-            const HVX_Vector scale = *(const HVX_Vector *)(p->scales + c*32);
+-            const HVX_Vector correction = *(const HVX_Vector *)(p->correction + c*32);
+-            float *dst = p->dst + (size_t)r*4*p->ld + c*32;
+-            HVX_Vector y[4];
+-            read_words(y, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
++        for (uint32_t t = 0; t < cols/2; ++t) {
++            // The two halves of a tile together: there is no overlap between the steps.
++            HVX_Vector slices[2*NSLICES], scale[2], correction[2], y[8];
+             #pragma unroll
+-            for (unsigned i = 0; i < 4; ++i) {
+-                y[i] = scale_value(y[i], scale, row_scale[i], correction);
++            for (unsigned h = 0; h < 2; ++h) {
++                read_slices(slices + h*NSLICES, tile + t*TILE_BYTES + h*SLICE_BYTES/2);
++                scale[h] = *(const HVX_Vector *)(p->scales + t*64 + h*32);
++                correction[h] = *(const HVX_Vector *)(p->correction + t*64 + h*32);
+             }
+-            if (gelu) {
+-                // All four rows at once, so that the long dependency chains of the sigmoid overlap.
++            hvx_fence_6(slices);
++            #pragma unroll
++            for (unsigned h = 0; h < 2; ++h) {
++                slices_to_words(y + 4*h, slices + h*NSLICES);
+                 #pragma unroll
+                 for (unsigned i = 0; i < 4; ++i) {
++                    y[4*h + i] = scale_value(y[4*h + i], scale[h], row_scale[i], correction[h]);
++                }
++            }
++            if (gelu) {
++                // All rows at once, so that the long dependency chains of the sigmoid overlap.
++                #pragma unroll
++                for (unsigned i = 0; i < 8; ++i) {
+                     y[i] = gelu_quick(y[i]);
+                 }
+             }
++            hvx_fence_4(y);
++            hvx_fence_4(y + 4);
++            float *dst = p->dst + (size_t)r*4*p->ld + t*64;
+             if (valid == 4) {
+                 #pragma unroll
+                 for (unsigned i = 0; i < 4; ++i) {
+-                    *(HVX_Vector *)(dst + i*p->ld) = y[i];
++                    HVX_Vector *out = (HVX_Vector *)(dst + i*p->ld);
++                    out[0] = y[i];
++                    out[1] = y[i + 4];
+                 }
+             } else {
+                 for (unsigned i = 0; i < valid; ++i) {
+-                    *(HVX_Vector *)(dst + i*p->ld) = y[i];
++                    HVX_Vector *out = (HVX_Vector *)(dst + i*p->ld);
++                    out[0] = y[i];
++                    out[1] = y[i + 4];
+                 }
+             }
+         }
+@@ -246,11 +276,26 @@ static void write_block_packed(const struct w4a8_panel *p, uint32_t b, uint32_t
+         const HVX_Vector row_scale02 = f16_splat_pair(s[0]*p->value_scale, s[2]*p->value_scale);
+         const HVX_Vector row_scale13 = f16_splat_pair(s[1]*p->value_scale, s[3]*p->value_scale);
+         #pragma unroll
+-        for (uint32_t c = 0; c < PACKED_COLS/32; ++c) {
+-            HVX_Vector y[4];
+-            read_words(y, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
+-            *out++ = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(y[0], y[2], correction[c], scales[c]), row_scale02));
+-            *out++ = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(y[1], y[3], correction[c], scales[c]), row_scale13));
++        for (uint32_t t = 0; t < block_tiles; ++t) {
++            // The two halves of a tile together: there is no overlap between the steps.
++            HVX_Vector slices[2*NSLICES], y[4];
++            const HVX_Vector scale[2] = {scales[2*t], scales[2*t + 1]};
++            const HVX_Vector offset[2] = {correction[2*t], correction[2*t + 1]};
++            read_slices(slices, tile + t*TILE_BYTES);
++            read_slices(slices + NSLICES, tile + t*TILE_BYTES + SLICE_BYTES/2);
++            hvx_fence_6(slices);
++            #pragma unroll
++            for (unsigned h = 0; h < 2; ++h) {
++                HVX_Vector w[4];
++                slices_to_words(w, slices + h*NSLICES);
++                y[2*h] = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(w[0], w[2], offset[h], scale[h]), row_scale02));
++                y[2*h + 1] = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(w[1], w[3], offset[h], scale[h]), row_scale13));
++            }
++            hvx_fence_4(y);
++            #pragma unroll
++            for (unsigned i = 0; i < 4; ++i) {
++                *out++ = y[i];
++            }
+         }
+     }
+ }
+@@ -271,8 +316,9 @@ static void write_block_rope(const struct w4a8_panel *p, uint32_t b, uint32_t ro
+             const uint8_t *tile = p->digits + (((r+g)/16)*p->nt + b*block_tiles)*TILE_BYTES + ((r+g)%16)*128;
+             #pragma unroll
+             for (uint32_t c = 0; c < PACKED_COLS/32; ++c) {
+-                HVX_Vector y[4];
+-                read_words(y, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
++                HVX_Vector slices[NSLICES], y[4];
++                read_slices(slices, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
++                slices_to_words(y, slices);
+                 *in++ = swiglu_words_to_f16(y[0], y[2], correction[c], scales[c]);
+                 *in++ = swiglu_words_to_f16(y[1], y[3], correction[c], scales[c]);
+             }
+@@ -386,20 +432,27 @@ static void push_weights(dma_queue_t dma, uint8_t *dst, const uint8_t *b, uint32
+     }
+ }
+ 
+-// 1 + scale for prepare_w4a8_activations_norm()
+-static void load_norm_factor(HVX_Vector *factor, const float *scale, uint32_t k) {
+-    const HVX_Vector one = hvx_vec_splat_f32(1.0f);
++// offset + scale for prepare_w4a8_activations_norm()
++static void load_norm_factor(HVX_Vector *factor, const float *scale, float offset, uint32_t k) {
++    const HVX_Vector one = hvx_vec_splat_f32(1.0f), first = hvx_vec_splat_f32(offset);
+     for (uint32_t i = 0; i < k/32; ++i) {
+-        const HVX_Vector f = hvx_vec_add_f32_f32(hvx_vmemu(scale + i*32), one);
+-        factor[i] = f16_from_f32_mul(f, f, one);
++        HVX_Vector v[2] = {hvx_vmemu(scale + i*32), first};
++        hvx_fence_2(v);
++        const HVX_Vector f = hvx_vec_add_f32_f32(v[0], v[1]);
++        v[0] = f16_from_f32_mul(f, f, one);
++        hvx_fence_2(v);
++        factor[i] = v[0];
+     }
+ }
+ 
+ static void load_norm_shift(HVX_Vector *shift, const float *values, uint32_t k) {
+     const HVX_Vector scale = hvx_vec_splat_f32(NORM_SCALE);
+     for (uint32_t i = 0; i < k/32; ++i) {
+-        const HVX_Vector v = hvx_vmemu(values + i*32);
+-        shift[i] = f16_from_f32_mul(v, v, scale);
++        HVX_Vector v[2] = {hvx_vmemu(values + i*32), scale};
++        hvx_fence_2(v);
++        v[0] = f16_from_f32_mul(v[0], v[0], v[1]);
++        hvx_fence_2(v);
++        shift[i] = v[0];
+     }
+ }
+ 
+@@ -413,7 +466,8 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+     const uint32_t group_size = params[0];
+     const bool swiglu = params[1] == 2;
+     const bool packed_result = params[2], packed_input = params[3];
+-    const bool norm = params[8] & 1, qkv = params[8] & 2;
++    const bool norm = params[8] & 1, qkv = params[8] & 2, rms = params[8] & 4;
++    const float packed_scale = ldexpf(PACKED_SCALE, -params[13]);
+     const uint32_t planes = params[11] > 1 ? params[11] : 1;
+     const struct htp_tensor *tail = norm ? NULL : octx->src[3];
+     if (!ctx->hmx_queue || planes > MAX_PLANES) {
+@@ -449,7 +503,7 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+     const size_t a_bytes_per_tile = a_stride + 64*sizeof(float) + rope_bytes_per_tile;
+     const size_t b_stride = 32*k;
+     const size_t columns_bytes = (sizeof(float) + sizeof(int32_t))*n;  // per plane: scales and corrections
+-    const size_t norm_bytes = norm ? 3*sizeof(HVX_Vector)*(k/32) : 0;
++    const size_t norm_bytes = norm ? 4*sizeof(HVX_Vector)*(k/32) : 0;
+     const size_t qkv_vectors = qkv ? 2*PACKED_COLS/32 + ctx->n_threads*ROPE_INPUT_VECTORS : 0;
+     const size_t fixed = hex_align_up(4*BIAS_BYTES + planes*columns_bytes + norm_bytes + qkv_vectors*sizeof(HVX_Vector), 2048);
+     const uint32_t mt = (m+63)/64;
+@@ -485,7 +539,7 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+         load_scales(scales + i*n, col_correction + i*n, scale[i], (const int32_t *)(weights[i] + (size_t)k*n/2), n,
+                     8 - first_bit);
+         if (packed_result && !swiglu) {
+-            value_scale[i] = normalize_scales(scales + i*n, n) * PACKED_SCALE;
++            value_scale[i] = normalize_scales(scales + i*n, n) * packed_scale;
+         }
+     }
+     if (swiglu) {
+@@ -494,22 +548,27 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+         if (packed_result) {
+             // Share the small scale of the result between both factors.
+             gate_scale *= ldexpf(1.0f, PACKED_GATE_LOG2);
+-            value_scale[0] *= PACKED_SCALE * ldexpf(1.0f, -PACKED_GATE_LOG2);
++            value_scale[0] *= packed_scale * ldexpf(1.0f, -PACKED_GATE_LOG2);
+         }
+     }
+     HVX_Vector *norm_tables = (HVX_Vector *)(ctx->vtcm_base + 4*BIAS_BYTES + planes*columns_bytes);
+-    const HVX_Vector *mod_factor[2] = {NULL, NULL}, *mod_shift = NULL;
++    const HVX_Vector *mod_factor[2] = {NULL, NULL}, *mod_shift[2] = {NULL, NULL};
+     if (norm) {
+-        const struct htp_tensor *second = octx->src[8], *shift = octx->src[9];
+-        load_norm_factor(norm_tables, htp_tensor_data(octx->src[3]), k);
++        const struct htp_tensor *second = octx->src[8], *shift = octx->src[9], *second_shift = octx->src[13];
++        const float offset = rms ? 0.0f : 1.0f;
++        load_norm_factor(norm_tables, htp_tensor_data(octx->src[3]), offset, k);
+         mod_factor[0] = mod_factor[1] = norm_tables;
+         if (second) {
+-            load_norm_factor(norm_tables + k/32, htp_tensor_data(second), k);
++            load_norm_factor(norm_tables + k/32, htp_tensor_data(second), offset, k);
+             mod_factor[1] = norm_tables + k/32;
+         }
+         if (shift) {
+             load_norm_shift(norm_tables + 2*(k/32), htp_tensor_data(shift), k);
+-            mod_shift = norm_tables + 2*(k/32);
++            mod_shift[0] = mod_shift[1] = norm_tables + 2*(k/32);
++        }
++        if (second_shift) {
++            load_norm_shift(norm_tables + 3*(k/32), htp_tensor_data(second_shift), k);
++            mod_shift[1] = norm_tables + 3*(k/32);
+         }
+     }
+ 
+@@ -572,7 +631,7 @@ int op_matmul_convrot(struct htp_ops_context *octx) {
+             .rows = rows, .k = k, .k0 = k0, .dma = ctx->dma, .group_size = group_size,
+             .packed_rows = packed_rows, .load_groups = load_groups,
+             .rotated = (HVX_Vector *)(b_buf[1] + act_threads*2*load_groups*group_bytes),
+-            .mod_factor = {mod_factor[0], mod_factor[1]}, .mod_shift = mod_shift,
++            .mod_factor = {mod_factor[0], mod_factor[1]}, .mod_shift = {mod_shift[0], mod_shift[1]}, .rms = rms,
+             .split = norm_split > first_row ? norm_split - first_row : 0, .epsilon = epsilon,
+         };
+         work_queue_run(ctx->work_queue, prepare, &panel, act_threads);
+diff --git a/src/ggml-hexagon/htp/hvx-f16x.h b/src/ggml-hexagon/htp/hvx-f16x.h
+index 569a740..b353605 100644
+--- a/src/ggml-hexagon/htp/hvx-f16x.h
++++ b/src/ggml-hexagon/htp/hvx-f16x.h
+@@ -23,7 +23,11 @@ static inline HVX_VectorPair f16x_mul_xx_f32(HVX_Vector a, HVX_Vector b) { retur
+ 
+ // Two F32 vectors times a scale to the even and the odd lanes of an F16 vector.
+ static inline HVX_Vector f16_from_f32_mul(HVX_Vector even, HVX_Vector odd, HVX_Vector scale) {
+-    return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(odd, scale), Q6_Vsf_vmpy_VsfVsf(even, scale));
++    return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(even, scale), Q6_Vsf_vmpy_VsfVsf(odd, scale));
++}
++// With a scale for each.
++static inline HVX_Vector f16_from_f32_mul2(HVX_Vector even, HVX_Vector scale0, HVX_Vector odd, HVX_Vector scale1) {
++    return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(even, scale0), Q6_Vsf_vmpy_VsfVsf(odd, scale1));
+ }
+ 
+ // Sums of 32 lanes: start with zero, finish with f32x_to_f32().
+@@ -50,6 +54,9 @@ static inline HVX_VectorPair f16x_mul_xx_f32(HVX_Vector a, HVX_Vector b) {
+ static inline HVX_Vector f16_from_f32_mul(HVX_Vector even, HVX_Vector odd, HVX_Vector scale) {
+     return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vmpy_VsfVsf(odd, scale), Q6_Vqf32_vmpy_VsfVsf(even, scale)));
+ }
++static inline HVX_Vector f16_from_f32_mul2(HVX_Vector even, HVX_Vector scale0, HVX_Vector odd, HVX_Vector scale1) {
++    return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vmpy_VsfVsf(odd, scale1), Q6_Vqf32_vmpy_VsfVsf(even, scale0)));
++}
+ 
+ static inline HVX_Vector f32x_add_xx(HVX_Vector a, HVX_Vector b) { return Q6_Vqf32_vadd_Vqf32Vqf32(a, b); }
+ static inline HVX_Vector f32x_add_xf(HVX_Vector a, HVX_Vector b) { return Q6_Vqf32_vadd_Vqf32Vsf(a, b); }
+@@ -57,6 +64,19 @@ static inline HVX_VectorPair f32x_mul_hh(HVX_Vector a, HVX_Vector b) { return Q6
+ static inline HVX_Vector f32x_to_f32(HVX_Vector a) { return Q6_Vsf_equals_Vqf32(a); }
+ #endif
+ 
++// A load or store in DDR can take a TLB miss, and a qf32 value that is live in a register then does not always survive
++// it: seen before v79 as one wrong vector in some millions. Kernels that work on DDR directly keep access and arithmetic
++// apart: load, fence, compute up to F32 or F16, fence, store. The vectors are what the arithmetic starts from or ends with.
++static inline __attribute__((always_inline)) void hvx_fence_2(HVX_Vector *v) {
++    asm volatile("" : "+v"(v[0]), "+v"(v[1]) :: "memory");
++}
++static inline __attribute__((always_inline)) void hvx_fence_4(HVX_Vector *v) {
++    asm volatile("" : "+v"(v[0]), "+v"(v[1]), "+v"(v[2]), "+v"(v[3]) :: "memory");
++}
++static inline __attribute__((always_inline)) void hvx_fence_6(HVX_Vector *v) {
++    asm volatile("" : "+v"(v[0]), "+v"(v[1]), "+v"(v[2]), "+v"(v[3]), "+v"(v[4]), "+v"(v[5]) :: "memory");
++}
++
+ // The same two numbers in all even and in all odd lanes.
+ static inline HVX_Vector f16_splat_pair(float even, float odd) {
+     const __fp16 v[2] = {(__fp16) even, (__fp16) odd};
+diff --git a/src/ggml-hexagon/htp/hvx-qknorm-rope.h b/src/ggml-hexagon/htp/hvx-qknorm-rope.h
+index de762ac..c6a03ee 100644
+--- a/src/ggml-hexagon/htp/hvx-qknorm-rope.h
++++ b/src/ggml-hexagon/htp/hvx-qknorm-rope.h
+@@ -34,9 +34,22 @@ static inline void rope_table_group(HVX_Vector * table, const float * theta, uin
+             part[r][j + 2] = Q6_V_hi_W(p);
+         }
+     }
++    // theta is in DDR, see hvx_fence_2()
++    #pragma unroll
++    for (uint32_t r = 0; r < 4; ++r) {
++        hvx_fence_4(part[r]);
++    }
++    HVX_Vector out[8];
++    #pragma unroll
+     for (uint32_t i = 0; i < 4; ++i) {
+-        table[i]     = f16_from_f32_mul(part[0][i], part[2][i], one);
+-        table[i + 4] = f16_from_f32_mul(part[1][i], part[3][i], one);
++        out[i]     = f16_from_f32_mul(part[0][i], part[2][i], one);
++        out[i + 4] = f16_from_f32_mul(part[1][i], part[3][i], one);
++    }
++    hvx_fence_4(out);
++    hvx_fence_4(out + 4);
++    #pragma unroll
++    for (uint32_t i = 0; i < 8; ++i) {
++        table[i] = out[i];
+     }
+ }
+ 
+@@ -44,9 +57,14 @@ static inline void rope_table_group(HVX_Vector * table, const float * theta, uin
+ static inline void qknorm_weights(HVX_Vector * out, const float * weight) {
+     const HVX_Vector one = hvx_vec_splat_f32(1.0f);
+     for (uint32_t j = 0; j < PACKED_COLS / 64; ++j) {
+-        const HVX_VectorPair w = Q6_W_vdeal_VVR(hvx_vmemu(weight + 64 * j + 32), hvx_vmemu(weight + 64 * j), -4);
+-        out[2 * j]     = f16_from_f32_mul(Q6_V_lo_W(w), Q6_V_lo_W(w), one);
+-        out[2 * j + 1] = f16_from_f32_mul(Q6_V_hi_W(w), Q6_V_hi_W(w), one);
++        HVX_Vector v[2] = {hvx_vmemu(weight + 64 * j), hvx_vmemu(weight + 64 * j + 32)};
++        hvx_fence_2(v);
++        const HVX_VectorPair w = Q6_W_vdeal_VVR(v[1], v[0], -4);
++        v[0] = f16_from_f32_mul(Q6_V_lo_W(w), Q6_V_lo_W(w), one);
++        v[1] = f16_from_f32_mul(Q6_V_hi_W(w), Q6_V_hi_W(w), one);
++        hvx_fence_2(v);
++        out[2 * j]     = v[0];
++        out[2 * j + 1] = v[1];
+     }
+ }
+ 
+@@ -92,17 +110,26 @@ static inline void qknorm_rope_rows(HVX_Vector * out, const HVX_Vector * x, uint
+         for (uint32_t i = 0; i < 2; ++i) {
+             const HVX_Vector factor = hvx_vec_repl_f32(factors);
+             factors = Q6_V_vror_VR(factors, sizeof(float));
++            // out can be in DDR, see hvx_fence_2()
++            HVX_Vector in[4] = {x[i], x[i + 2], x[i + 4], x[i + 6]}, y[4];
++            hvx_fence_4(in);
+             #pragma unroll
+             for (uint32_t j = 0; j < 2; ++j) {
+-                const HVX_VectorPair p = Q6_W_vdeal_VVR(x[4 * j + 2 + i], x[4 * j + i], -4);
++                const HVX_VectorPair p = Q6_W_vdeal_VVR(in[2 * j + 1], in[2 * j], -4);
+                 const HVX_Vector a = f16x_to_f16(f16x_mul_xh(f16x_mul_hh(Q6_V_lo_W(p), factor), weight[2 * j]));
+                 const HVX_Vector b = f16x_to_f16(f16x_mul_xh(f16x_mul_hh(Q6_V_hi_W(p), factor), weight[2 * j + 1]));
+                 const HVX_Vector c = table[j], s = table[j + 2];
+                 const HVX_Vector even = f16x_to_f16(f16x_sub_xx(f16x_mul_hh(a, c), f16x_mul_hh(b, s)));
+                 const HVX_Vector odd  = f16x_to_f16(f16x_add_xx(f16x_mul_hh(a, s), f16x_mul_hh(b, c)));
+                 const HVX_VectorPair rows = Q6_Wh_vshuffoe_VhVh(odd, even);
+-                out[i * ROPE_ROW_VECTORS + j]       = Q6_V_lo_W(rows);
+-                out[(i + 2) * ROPE_ROW_VECTORS + j] = Q6_V_hi_W(rows);
++                y[j]     = Q6_V_lo_W(rows);
++                y[j + 2] = Q6_V_hi_W(rows);
++            }
++            hvx_fence_4(y);
++            #pragma unroll
++            for (uint32_t j = 0; j < 2; ++j) {
++                out[i * ROPE_ROW_VECTORS + j]       = y[j];
++                out[(i + 2) * ROPE_ROW_VECTORS + j] = y[j + 2];
+             }
+             table += 4;
+         }
+diff --git a/src/ggml-hexagon/htp/modulation-ops.c b/src/ggml-hexagon/htp/modulation-ops.c
+index c68db69..a703e92 100644
+--- a/src/ggml-hexagon/htp/modulation-ops.c
++++ b/src/ggml-hexagon/htp/modulation-ops.c
+@@ -1,6 +1,7 @@
+ #include <HAP_farf.h>
+ #include <hexagon_protos.h>
+ 
++#include <math.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -273,8 +274,8 @@ static void gated_residual_packed_worker(unsigned int nth, unsigned int ith, voi
+ }
+ 
+ // The gates of two rows in turn, as F16 with the scale of the packed layout taken out.
+-static void gated_residual_packed_gates(HVX_Vector * out, const float * even, const float * odd, uint32_t features) {
+-    const HVX_Vector scale = hvx_vec_splat_f32(1.0f / PACKED_SCALE);
++static void gated_residual_packed_gates(HVX_Vector * out, const float * even, const float * odd, uint32_t features, int shrink) {
++    const HVX_Vector scale = hvx_vec_splat_f32(ldexpf(1.0f / PACKED_SCALE, shrink));
+     for (uint32_t i = 0; i < features / 32u; ++i) {
+         out[i] = f16_from_f32_mul(((const HVX_Vector *) even)[i], ((const HVX_Vector *) odd)[i], scale);
+     }
+@@ -406,7 +407,7 @@ int op_modulation(struct htp_ops_context * octx) {
+         const float * second = mctx.params[has_second ? 1 : 0];
+         const float * rows[3][2] = { { mctx.params[0], mctx.params[0] }, { mctx.params[0], second }, { second, second } };
+         for (uint32_t i = 0; i < 3u; ++i) {
+-            gated_residual_packed_gates((HVX_Vector *) cursor, rows[i][0], rows[i][1], src0->ne[0]);
++            gated_residual_packed_gates((HVX_Vector *) cursor, rows[i][0], rows[i][1], src0->ne[0], octx->op_params[3]);
+             mctx.gates[i] = (const HVX_Vector *) cursor;
+             cursor += row_bytes;
+         }
+diff --git a/src/ggml-hexagon/htp/qknorm-rope-ops.c b/src/ggml-hexagon/htp/qknorm-rope-ops.c
+index 2463826..1b26118 100644
+--- a/src/ggml-hexagon/htp/qknorm-rope-ops.c
++++ b/src/ggml-hexagon/htp/qknorm-rope-ops.c
+@@ -16,6 +16,7 @@ struct qknorm_rope_context {
+     const float * theta;
+     uint8_t * dst;
+     uint32_t rotate_half;
++    uint32_t quarters;  // rotate_half with the second and the third quarter of the head exchanged
+     uint32_t dst_f16;
+     uint32_t head_dim;
+     uint32_t n_heads;
+@@ -105,6 +106,18 @@ static inline void qknorm_rope_apply_half(float * restrict dst, const float * re
+     }
+ }
+ 
++// [q0 q1 | q2 q3] <-> [q0 q2 | q1 q3] for a head of two vectors
++static inline HVX_VectorPair qknorm_rope_swap_quarters(HVX_Vector lo, HVX_Vector hi) {
++    return Q6_W_vdeal_VVR(hi, lo, -64);
++}
++
++static inline void qknorm_rope_swap_quarters_inplace(float * restrict x) {
++    HVX_Vector * v = (HVX_Vector *) x;
++    const HVX_VectorPair p = qknorm_rope_swap_quarters(v[0], v[1]);
++    v[0] = Q6_V_lo_W(p);
++    v[1] = Q6_V_hi_W(p);
++}
++
+ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
+     struct qknorm_rope_context * c = (struct qknorm_rope_context *) data;
+     struct htp_thread_trace * tr = &c->ctx->trace[i];
+@@ -133,7 +146,14 @@ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
+                 float * out = c->dst_f16 ? rotated : (float *) dst;
+                 hvx_fast_rms_norm_mul_f32((const uint8_t *) src, (const uint8_t *) c->weight,
+                                            (uint8_t *) normalized, c->head_dim, c->epsilon);
+-                if (c->rotate_half) {
++                if (c->quarters) {
++                    qknorm_rope_swap_quarters_inplace(normalized);
++                    qknorm_rope_apply_half(rotated, normalized, theta_packed, sin_packed, c->head_dim);
++                    qknorm_rope_swap_quarters_inplace(rotated);
++                    if (!c->dst_f16) {
++                        memcpy(dst, rotated, dst_row_size);
++                    }
++                } else if (c->rotate_half) {
+                     qknorm_rope_apply_half(out, normalized, theta_packed, sin_packed, c->head_dim);
+                 } else {
+                     qknorm_rope_apply_interleaved(out, normalized, theta_packed, c->head_dim);
+@@ -214,7 +234,7 @@ static inline HVX_Vector qknorm_rope_group_scale(const HVX_Vector * restrict x,
+ static inline __attribute__((always_inline)) void qknorm_rope_head(uint8_t * restrict dst, const HVX_Vector * restrict x,
+                                                                    HVX_Vector scale, const HVX_Vector * restrict wc,
+                                                                    const HVX_Vector * restrict ws, uint32_t hv, bool f16,
+-                                                                   bool interleaved) {
++                                                                   bool interleaved, bool quarters) {
+     HVX_Vector * out = (HVX_Vector *) dst;
+     HVX_Vector lo[4], hi[4];
+     for (uint32_t v = 0; v < hv; ++v) {
+@@ -224,6 +244,10 @@ static inline __attribute__((always_inline)) void qknorm_rope_head(uint8_t * res
+             const HVX_VectorPair p = Q6_W_vdeal_VVR(xb, xa, -4);
+             xa = Q6_V_lo_W(p);
+             xb = Q6_V_hi_W(p);
++        } else if (quarters) {
++            const HVX_VectorPair p = qknorm_rope_swap_quarters(xa, xb);
++            xa = Q6_V_lo_W(p);
++            xb = Q6_V_hi_W(p);
+         }
+         const HVX_Vector a = hvx_vec_mul_f32_f32(xa, scale);
+         const HVX_Vector b = hvx_vec_mul_f32_f32(xb, scale);
+@@ -232,6 +256,11 @@ static inline __attribute__((always_inline)) void qknorm_rope_head(uint8_t * res
+         hi[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(b, wc[v + hv]),
+                                                              Q6_Vqf32_vmpy_VsfVsf(a, ws[v + hv])));
+     }
++    if (quarters) {
++        const HVX_VectorPair p = qknorm_rope_swap_quarters(lo[0], hi[0]);
++        lo[0] = Q6_V_lo_W(p);
++        hi[0] = Q6_V_hi_W(p);
++    }
+     if (interleaved) {
+         for (uint32_t v = 0; v < hv; ++v) {
+             const HVX_VectorPair p = Q6_W_vshuff_VVR(hi[v], lo[v], -4);
+@@ -280,16 +309,18 @@ static void qknorm_rope_dma_block(const struct qknorm_rope_context * c, uint8_t
+                 uint8_t * dst = dst_tile + ((size_t) (first + h) * count + t) * row;
+                 const HVX_Vector scale = hvx_vec_repl_f32(scales);
+                 scales = Q6_V_vror_VR(scales, sizeof(float));
+-                if (c->rotate_half) {
++                if (c->quarters) {
++                    qknorm_rope_head(dst, x, scale, wc, ws, 1, c->dst_f16 != 0, false, true);
++                } else if (c->rotate_half) {
+                     if (c->dst_f16) {
+-                        qknorm_rope_head(dst, x, scale, wc, ws, hv, true, false);
++                        qknorm_rope_head(dst, x, scale, wc, ws, hv, true, false, false);
+                     } else {
+-                        qknorm_rope_head(dst, x, scale, wc, ws, hv, false, false);
++                        qknorm_rope_head(dst, x, scale, wc, ws, hv, false, false, false);
+                     }
+                 } else if (c->dst_f16) {
+-                    qknorm_rope_head(dst, x, scale, wc, ws, hv, true, true);
++                    qknorm_rope_head(dst, x, scale, wc, ws, hv, true, true, false);
+                 } else {
+-                    qknorm_rope_head(dst, x, scale, wc, ws, hv, false, true);
++                    qknorm_rope_head(dst, x, scale, wc, ws, hv, false, true, false);
+                 }
+             }
+         }
+@@ -314,9 +345,18 @@ static inline void qknorm_rope_dma_load(const struct qknorm_rope_context * c, dm
+                                         uint8_t * theta_tile, struct qknorm_rope_block b) {
+     const size_t src_row = (size_t) c->head_dim * c->n_heads * sizeof(float);
+     const size_t theta_row = (size_t) c->head_dim * 2 * sizeof(float);
+-    const uint8_t * src = (const uint8_t *) c->src + ((size_t) b.batch * c->n_tokens + b.token) * src_row;
++    const uint8_t * src = (const uint8_t *) (c->src + ((size_t) b.batch * c->n_tokens + b.token) * c->src_token_stride);
+     const uint8_t * theta = (const uint8_t *) c->theta + (size_t) b.token * theta_row;
+-    qknorm_rope_dma_push(queue, src_tile, src, b.count * src_row, 1);
++    if (c->src_head_stride == c->head_dim) {
++        qknorm_rope_dma_push(queue, src_tile, src, b.count * src_row, 1);
++    } else {
++        // heads out of longer rows, q or k inside a common projection
++        const size_t head = (size_t) c->head_dim * sizeof(float);
++        while (!dma_queue_push(queue, dma_make_ptr(src_tile, src), head, (size_t) c->src_head_stride * sizeof(float), head,
++                               b.count * c->n_heads)) {
++            dma_queue_flush(queue);
++        }
++    }
+     qknorm_rope_dma_push(queue, theta_tile, theta, b.count * theta_row, 1);
+ }
+ 
+@@ -344,6 +384,8 @@ static void qknorm_rope_dma_worker(unsigned int n, unsigned int i, void * data)
+             f[e]                   = c->weight[2 * e];
+             f[e + c->head_dim / 2] = c->weight[2 * e + 1];
+         }
++    } else if (c->quarters) {
++        qknorm_rope_swap_quarters_inplace((float *) w);
+     }
+ 
+     // Queue order per block: n_heads writes that free its output tile, then the two loads.
+@@ -393,8 +435,9 @@ static void qknorm_rope_dma_worker(unsigned int n, unsigned int i, void * data)
+ static bool qknorm_rope_dma_setup(struct qknorm_rope_context * c) {
+     const uint32_t row = c->head_dim * c->n_heads;
+     if ((c->head_dim != 64 && c->head_dim != 128 && c->head_dim != 256) ||
+-        c->n_heads > QKNORM_ROPE_MAX_HEADS || c->src_head_stride != c->head_dim || c->src_token_stride != row ||
+-        (c->n_batches > 1 && c->src_batch_stride != row * c->n_tokens) ||
++        c->n_heads > QKNORM_ROPE_MAX_HEADS || c->src_token_stride != c->src_head_stride * c->n_heads ||
++        c->src_head_stride < c->head_dim || c->src_head_stride > 8 * c->head_dim ||
++        (c->n_batches > 1 && c->src_batch_stride != c->src_token_stride * c->n_tokens) ||
+         (((uintptr_t) c->src | (uintptr_t) c->theta | (uintptr_t) c->dst) & 127)) {
+         return false;
+     }
+@@ -437,7 +480,8 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
+     if (head_dim == 0 || head_dim > 256 || head_dim % 64 != 0 || n_heads == 0 || n_tokens == 0 || n_batches == 0 ||
+         weight_elements != head_dim || theta_elements < (uint64_t) n_tokens * 2 * head_dim ||
+         dst_elements != output_elements || src->nb[0] != sizeof(float) ||
+-        src->nb[1] % sizeof(float) || src->nb[2] % sizeof(float) || src->nb[3] % sizeof(float)) {
++        src->nb[1] % sizeof(float) || src->nb[2] % sizeof(float) || src->nb[3] % sizeof(float) ||
++        (octx->op_params[1] == 2 && head_dim != 64)) {
+         return HTP_STATUS_INVAL_PARAMS;
+     }
+ 
+@@ -451,6 +495,7 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
+         .theta = (const float *) theta->data,
+         .dst = (uint8_t *) dst->data,
+         .rotate_half = octx->op_params[1] != 0,
++        .quarters = octx->op_params[1] == 2,
+         .dst_f16 = dst->type == HTP_TYPE_F16,
+         .head_dim = head_dim,
+         .n_heads = n_heads,
+diff --git a/src/ggml.c b/src/ggml.c
+index 44900ba..0b7687d 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -3260,6 +3260,11 @@ void ggml_qknorm_rope_set_fast(struct ggml_tensor * a, bool fast) {
+     ggml_set_op_params_i32(a, 2, fast ? 1 : 0);
+ }
+ 
++void ggml_qknorm_rope_set_quarters(struct ggml_tensor * a) {
++    GGML_ASSERT(a->op == GGML_OP_QKNORM_ROPE && ggml_get_op_params_i32(a, 1) == 1);
++    ggml_set_op_params_i32(a, 1, 2);
++}
++
+ struct ggml_tensor * ggml_qknorm_rope(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+@@ -3454,6 +3459,9 @@ struct ggml_tensor * ggml_gated_residual(
+ 
+     struct ggml_tensor * result = ggml_dup_tensor(ctx, base);
+     ggml_set_op_params_i32(result, 0, (int32_t) split);
++    if (branch->op == GGML_OP_MUL_MAT_CONVROT) {
++        ggml_set_op_params_i32(result, 3, ggml_get_op_params_i32(branch, 13));
++    }
+     result->op     = GGML_OP_GATED_RESIDUAL;
+     result->src[0] = base;
+     result->src[1] = branch;
+@@ -3503,6 +3511,20 @@ struct ggml_tensor * ggml_norm_modulate_split(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_rms_norm_modulate(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * factor0,
++        struct ggml_tensor  * shift0,
++        int64_t               split,
++        struct ggml_tensor  * factor1,
++        struct ggml_tensor  * shift1,
++        float                 eps) {
++    struct ggml_tensor * result = ggml_norm_modulate_split(ctx, x, factor0, shift0, split, factor1, shift1, eps);
++    ggml_set_op_params_i32(result, 1, 2);
++    return result;
++}
++
+ // ggml_l2_norm
+ 
+ static struct ggml_tensor * ggml_l2_norm_impl(
+@@ -3620,6 +3642,7 @@ struct ggml_tensor * ggml_mul_mat_convrot(
+         int32_t               group_size,
+         struct ggml_tensor  * activation_tail) {
+     const bool packed = ggml_convrot_is_packed(activation);
++    GGML_ASSERT(!packed || activation->op != GGML_OP_MUL_MAT_CONVROT || ggml_get_op_params_i32(activation, 13) == 0);
+     GGML_ASSERT(packed ? group_size == 256 && activation_tail == NULL : activation->type == GGML_TYPE_F32);
+     GGML_ASSERT(weight_scale->type == GGML_TYPE_F32 && ggml_is_vector(weight_scale));
+     GGML_ASSERT(weight_scale->ne[0] == weight->ne[1]);
+@@ -3698,19 +3721,26 @@ bool ggml_mul_mat_convrot_fuse_norm(struct ggml_tensor * a, bool zero_shift) {
+     if (norm->op != GGML_OP_NORM_MODULATE || norm->ne[0] % 256 != 0 || !ggml_is_contiguous(norm->src[0])) {
+         return false;
+     }
+-    if (norm->src[3] != NULL && (norm->ne[2] * norm->ne[3] != 1 || (!zero_shift && norm->src[4] != norm->src[2]))) {
++    const bool rms = ggml_get_op_params_i32(norm, 1) == 2;
++    if (norm->src[3] != NULL && (norm->ne[2] * norm->ne[3] != 1 || (!zero_shift && !rms && norm->src[4] != norm->src[2]))) {
+         return false;
+     }
+     a->src[1] = norm->src[0];
+     a->src[3] = norm->src[1];
+     a->src[8] = norm->src[3];
+     a->src[9] = zero_shift ? NULL : norm->src[2];
+-    ggml_set_op_params_i32(a, 8, GGML_CONVROT_NORM_MODULATE);
++    a->src[13] = zero_shift || !rms ? NULL : norm->src[4];
++    ggml_set_op_params_i32(a, 8, GGML_CONVROT_NORM_MODULATE | (rms ? GGML_CONVROT_NORM_RMS : 0));
+     ggml_set_op_params_i32(a, 9, ggml_get_op_params_i32(norm, 0));
+     ggml_set_op_params_f32(a, 10, ggml_get_op_params_f32(norm, 2));
+     return true;
+ }
+ 
++void ggml_mul_mat_convrot_shrink(struct ggml_tensor * a, int log2) {
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_CONVROT && ggml_convrot_is_packed(a) && log2 >= 0 && log2 <= 8);
++    ggml_set_op_params_i32(a, 13, log2);
++}
++
+ struct ggml_tensor * ggml_mul_mat_convrot_planes(struct ggml_context * ctx, struct ggml_tensor ** a, int n) {
+     GGML_ASSERT(n >= 1 && n <= 3);
+     for (int i = 0; i < n; ++i) {

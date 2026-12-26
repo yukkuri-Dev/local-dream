@@ -128,6 +128,14 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-qwen21-fast.
 # (LOCALDREAM_FAST_FUSE, off: separate ops).
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-stream-ahead.patch" "${SDCPP_DIR}/ggml")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-stream-ahead.patch" "${SDCPP_DIR}")
+# MiniMax-H3-Image on 8 Gen 2/3: the fused steps for its blocks, the text encoder of Qwen Image 2.1 with
+# the ClipProj layers in place of the 27B one, and its VAE. The published INT4 file is used as it is: the
+# loader reorders the rows of q and k, and the token refiner is converted to INT4 once, to a file beside it.
+# Also for all models: on v75 a qf32 value that is live in an HVX register across a load or store in DDR
+# sometimes changes, which gave coloured spots and pictures that differ between equal requests. The ConvRot
+# kernels and the 2x upscale of the VAE now keep memory access and arithmetic apart.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-h3-image.patch" "${SDCPP_DIR}/ggml")
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-h3-image.patch" "${SDCPP_DIR}")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)

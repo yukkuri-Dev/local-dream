@@ -1,0 +1,2054 @@
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+index 8f9f226..07bcc6f 100644
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -13,6 +13,7 @@
+ #include "core/util.h"
+ #include "model/diffusion/model.hpp"
+ #include "model/te/clip.hpp"
++#include "model/te/clipproj_connector.hpp"
+ #include "model/te/llm.hpp"
+ #include "model/te/t5.hpp"
+ #include "model_loader.h"
+@@ -1761,6 +1762,7 @@ struct LLMEmbedder : public Conditioner {
+     std::shared_ptr<BPETokenizer> tokenizer;
+     std::shared_ptr<LLM::LLMRunner> llm;
+     std::shared_ptr<T5Runner> byt5;
++    std::shared_ptr<ClipProjConnectorRunner> clipproj;
+ 
+     LLMEmbedder(ggml_backend_t backend,
+                 const String2TensorStorage& tensor_storage_map      = {},
+@@ -1806,6 +1808,9 @@ struct LLMEmbedder : public Conditioner {
+                                                "text_encoders.llm",
+                                                enable_vision,
+                                                weight_manager);
++        if (sd_version_is_minimax_h3(version) && tensor_storage_map.count(std::string(ClipProjConnectorRunner::prefix) + ".mean_in")) {
++            clipproj = std::make_shared<ClipProjConnectorRunner>(backend, llm->config.hidden_size, 5120, tensor_storage_map, weight_manager);
++        }
+         if (sd_version_is_hunyuan_video(version)) {
+             const std::string byt5_prefix = "text_encoders.t5xxl.transformer";
+             for (const auto& [name, _] : tensor_storage_map) {
+@@ -1826,6 +1831,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->get_param_tensors(tensors, "text_encoders.t5xxl.transformer");
+         }
++        if (clipproj) {
++            clipproj->get_param_tensors(tensors);
++        }
+     }
+ 
+     void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) override {
+@@ -1837,6 +1845,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_max_graph_vram_bytes(max_vram_bytes);
+         }
++        if (clipproj) {
++            clipproj->set_max_graph_vram_bytes(max_vram_bytes);
++        }
+     }
+ 
+     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override {
+@@ -1844,6 +1855,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_runtime_backends(backends);
+         }
++        if (clipproj) {
++            clipproj->set_runtime_backends(backends);
++        }
+     }
+ 
+     void set_graph_cut_layer_split_enabled(bool enabled) override {
+@@ -1853,6 +1867,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_graph_cut_layer_split_enabled(enabled);
+         }
++        if (clipproj) {
++            clipproj->set_graph_cut_layer_split_enabled(enabled);
++        }
+     }
+ 
+     void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) override {
+@@ -1862,6 +1879,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_graph_cut_layer_split_backend_vram_limits(limits);
+         }
++        if (clipproj) {
++            clipproj->set_graph_cut_layer_split_backend_vram_limits(limits);
++        }
+     }
+ 
+     void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
+@@ -1869,6 +1889,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->get_param_tensors(tensors, "text_encoders.t5xxl.transformer");
+         }
++        if (clipproj) {
++            clipproj->get_param_tensors(tensors);
++        }
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
+@@ -1876,6 +1899,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_flash_attention_enabled(enabled);
+         }
++        if (clipproj) {
++            clipproj->set_flash_attention_enabled(enabled);
++        }
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
+@@ -1885,6 +1911,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_weight_adapter(adapter);
+         }
++        if (clipproj) {
++            clipproj->set_weight_adapter(adapter);
++        }
+     }
+ 
+     void runner_end() override {
+@@ -1894,6 +1923,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->runner_end();
+         }
++        if (clipproj) {
++            clipproj->runner_end();
++        }
+     }
+ 
+     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
+@@ -2012,6 +2044,10 @@ struct LLMEmbedder : public Conditioner {
+                                           image_grids,
+                                           position_ids);
+         GGML_ASSERT(!hidden_states.empty());
++        if (clipproj) {
++            hidden_states = clipproj->compute(n_threads, hidden_states);
++            GGML_ASSERT(!hidden_states.empty());
++        }
+         hidden_states = apply_token_weights(std::move(hidden_states), weights);
+         GGML_ASSERT(hidden_states.shape()[1] > prompt_template_encode_start_idx);
+ 
+@@ -2106,7 +2142,7 @@ struct LLMEmbedder : public Conditioner {
+ 
+         if (sd_version_is_minimax_h3(version)) {
+             prompt_template_encode_start_idx = 0;
+-            out_layers                       = {50};
++            out_layers                       = {clipproj ? 24 : 50};  // the ClipProj files read layer 24
+             prompt_attn_range                = {0, 0};
+ 
+             if (llm->enable_vision) {
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+index 7971005..26eb502 100644
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -940,7 +940,8 @@ namespace sd::ggml_graph_cut {
+                       ggml_cgraph* gf,
+                       PlanCache* cache,
+                       const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                      const char* log_desc) {
++                      const char* log_desc,
++                      const std::function<void()>& before_build) {
+         GGML_ASSERT(backend != nullptr);
+         GGML_ASSERT(gf != nullptr);
+         GGML_ASSERT(cache != nullptr);
+@@ -954,6 +955,9 @@ namespace sd::ggml_graph_cut {
+             }
+         }
+ 
++        if (before_build) {
++            before_build();
++        }
+         int64_t t_plan_begin = ggml_time_ms();
+         plans.push_front(build_plan(backend, gf, params_tensor_set, log_desc));
+         if (plans.size() > PlanCache::MAX_PLANS) {
+diff --git a/src/core/ggml_graph_cut.h b/src/core/ggml_graph_cut.h
+index c93f368..e9c2757 100644
+--- a/src/core/ggml_graph_cut.h
++++ b/src/core/ggml_graph_cut.h
+@@ -3,6 +3,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <functional>
+ #include <list>
+ #include <string>
+ #include <unordered_map>
+@@ -94,11 +95,14 @@ namespace sd::ggml_graph_cut {
+                     ggml_cgraph* gf,
+                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+                     const char* log_desc);
++    // `before_build` runs when there is no plan for this graph yet. Making one sets the data pointers of the
++    // weights for a moment, so nothing may be loading them then.
+     Plan resolve_plan(ggml_backend_t backend,
+                       ggml_cgraph* gf,
+                       PlanCache* cache,
+                       const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                      const char* log_desc);
++                      const char* log_desc,
++                      const std::function<void()>& before_build = nullptr);
+ 
+ }  // namespace sd::ggml_graph_cut
+ 
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 7c69236..510e7d0 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -387,7 +387,12 @@ bool GGMLRunner::resolve_graph_cut_plan(ggml_cgraph* gf,
+                                                  gf,
+                                                  &graph_cut_plan_cache_,
+                                                  params_tensor_set_,
+-                                                 get_desc().c_str());
++                                                 get_desc().c_str(),
++                                                 [this]() {
++                                                     if (auto manager = residency_manager.lock()) {
++                                                         manager->wait_for_background_loads();
++                                                     }
++                                                 });
+     return true;
+ }
+ 
+diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
+index a975f8d..806a6e6 100644
+--- a/src/device_residency_manager.h
++++ b/src/device_residency_manager.h
+@@ -80,6 +80,8 @@ struct DeviceResidencyManager {
+     virtual void reserve_params_memory(const std::vector<ggml_tensor*>& tensors) {}
+     // Whether enough loads are waiting already to keep the loader busy during the next segments.
+     virtual bool background_loader_busy() const { return true; }
++    // Until no weights are being loaded any more.
++    virtual void wait_for_background_loads() const {}
+     // Load a part of the weights of the model that runs next in the same way. False if there is nothing left
+     // to load or no room for it.
+     virtual bool load_next_model_part(const DeviceMemoryRequest& request) { return false; }
+diff --git a/src/model.h b/src/model.h
+index 015cd12..78f2eb1 100644
+--- a/src/model.h
++++ b/src/model.h
+@@ -45,6 +45,7 @@ enum SDVersion {
+     VERSION_FLUX2_KLEIN,
+     VERSION_LTXAV,
+     VERSION_MINIMAX_H3,
++    VERSION_MINIMAX_H3_IMAGE,
+     VERSION_HIDREAM_O1,
+     VERSION_Z_IMAGE,
+     VERSION_BOOGU_IMAGE,
+@@ -131,7 +132,7 @@ static inline bool sd_version_is_ltxav(SDVersion version) {
+ }
+ 
+ static inline bool sd_version_is_minimax_h3(SDVersion version) {
+-    return version == VERSION_MINIMAX_H3;
++    return version == VERSION_MINIMAX_H3 || version == VERSION_MINIMAX_H3_IMAGE;
+ }
+ 
+ static inline bool sd_version_is_wan(SDVersion version) {
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index 3e2b69d..4b57d26 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_DIFFUSION_MINIMAX_H3_HPP__
+ 
+ #include <algorithm>
++#include <array>
+ #include <cinttypes>
+ #include <cmath>
+ #include <set>
+@@ -13,6 +14,7 @@
+ 
+ #include "core/ggml_graph_cut.h"
+ #include "model/diffusion/dit.hpp"
++#include "model/common/convrot_fusion.hpp"
+ #include "model/diffusion/model.hpp"
+ 
+ namespace MiniMaxH3 {
+@@ -21,6 +23,10 @@ namespace MiniMaxH3 {
+     constexpr float FRAME_RESCALE        = 5.f / 3.f;
+     constexpr float VISUAL_COND_TIMESTEP = 0.999f;
+ 
++    inline constexpr std::array<float, 7> pdd_sigmas = {
++        1.f, 0.9675236940383911f, 0.8875485062599182f, 0.75f,
++        0.5327739119529724f, 0.23200887441635132f, 0.f};
++
+     struct Config {
+         int64_t hidden_size              = 5376;
+         int64_t num_layers               = 50;
+@@ -36,6 +42,11 @@ namespace MiniMaxH3 {
+         int64_t time_embed_dim           = 2688;
+         int64_t rope_inv_freq_len        = 16;
+         int64_t adaln_curve_grid         = 0;
++        int64_t pdd_num_inference_steps  = 1;
++        // The RoPE turns neighbouring columns of q and k instead of columns that are half of the rotated part apart. The
++        // loader puts the rows of INT4 weights into that order, unless the file has them so and says it with a tensor
++        // "rope.interleaved".
++        bool rope_interleaved            = false;
+         int patch_t                      = 1;
+         int patch_h                      = 2;
+         int patch_w                      = 2;
+@@ -77,6 +88,15 @@ namespace MiniMaxH3 {
+             }
+             if (const auto* weight = find("audio_patch_proj.weight")) {
+                 config.audio_latent_channels = weight->ne[0];
++            } else {
++                config.audio_latent_channels = 0;
++            }
++            if (const auto* weight = find("final_layer.video_out.weight")) {
++                const int64_t patch_dim        = config.video_latent_channels * config.patch_t * config.patch_h * config.patch_w;
++                config.pdd_num_inference_steps = patch_dim > 0 ? weight->ne[1] / patch_dim : 1;
++            }
++            if (config.audio_latent_channels == 0 && config.pdd_num_inference_steps != 6) {
++                throw std::runtime_error("MiniMax-H3-Image requires a checkpoint with its six-step PDD heads included");
+             }
+             config.num_layers               = count_blocks(tensors, prefix + ".blocks.");
+             config.token_refiner_num_layers = count_blocks(tensors, prefix + ".token_refiner.blocks.");
+@@ -104,6 +124,10 @@ namespace MiniMaxH3 {
+                     config.time_embed_dim = weight->ne[1];
+                 }
+             }
++            config.rope_interleaved = find("rope.interleaved") != nullptr;
++            if (const auto* last = find("blocks." + std::to_string(config.num_layers - 1) + ".attn.qkv_proj.weight")) {
++                config.rope_interleaved |= last->paired_rope_heads > 0;
++            }
+             if (const auto* inv_freq = find("rope.inv_freq")) {
+                 config.rope_inv_freq_len = inv_freq->ne[0];
+             }
+@@ -138,6 +162,26 @@ namespace MiniMaxH3 {
+         }
+     };
+ 
++    // What the fused steps of a block need, see ConvRotFusion. Text rows first, then those of one image.
++    struct FusedRows {
++        ggml_tensor* theta = nullptr;  // [2, 2, head_dim / 2, L]
++        int64_t text_rows  = 0;
++        int64_t text_row   = 0;  // of the modulation
++        int64_t image_row  = 0;
++    };
++
++    // x + branch * gate
++    static ggml_tensor* fused_residual(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* branch, ggml_tensor* gate0, int64_t split, ggml_tensor* gate1) {
++        auto packed = ConvRotFusion::packed(ctx, branch);
++        if (packed == nullptr) {
++            return nullptr;
++        }
++        // The text rows of the feed-forward blocks reach values of some millions.
++        ggml_mul_mat_convrot_shrink(packed, 3);
++        auto out = ggml_gated_residual(ctx->ggml_ctx, x, packed, gate0, split, gate1);
++        return ConvRotFusion::supported(ctx, out) ? out : nullptr;
++    }
++
+     struct MLP : public UnaryBlock {
+         MLP(int64_t hidden_size,
+             int64_t ffn_hidden_size) {
+@@ -153,6 +197,25 @@ namespace MiniMaxH3 {
+                                               ggml_silu(ctx->ggml_ctx, uv[0]),
+                                               uv[1]));
+         }
++
++        // x: the result of ggml_rms_norm_modulate()
++        ggml_tensor* forward_fused(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto fc1 = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
++            auto fc2 = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
++            auto uv  = ConvRotFusion::linear(ctx, fc1, x, false);
++            if (uv == nullptr) {
++                return nullptr;
++            }
++            auto h = ggml_mul_mat_convrot_swiglu(ctx->ggml_ctx, uv);
++            if (!ConvRotFusion::supported(ctx, h)) {
++                return nullptr;
++            }
++            if (fc2->takes_packed(ctx)) {
++                auto packed = ConvRotFusion::packed(ctx, h);
++                h           = packed != nullptr ? packed : h;
++            }
++            return fc2->forward(ctx, h);
++        }
+     };
+ 
+     static ggml_tensor* attention_layout(ggml_context* ctx, ggml_tensor* x) {
+@@ -162,13 +225,14 @@ namespace MiniMaxH3 {
+ 
+     static ggml_tensor* apply_partial_rope(ggml_context* ctx,
+                                            ggml_tensor* x,
+-                                           ggml_tensor* pe) {
++                                           ggml_tensor* pe,
++                                           bool interleaved) {
+         int64_t rot_dim = pe->ne[2] * 2;
+         GGML_ASSERT(rot_dim <= x->ne[0]);
+         auto rotated = Rope::apply_rope(ctx,
+                                         ggml_ext_slice(ctx, x, 0, 0, rot_dim),
+                                         pe,
+-                                        false);
++                                        interleaved);
+         if (rot_dim == x->ne[0]) {
+             return rotated;
+         }
+@@ -179,12 +243,14 @@ namespace MiniMaxH3 {
+     struct Attention : public GGMLBlock {
+         int64_t heads;
+         int64_t head_dim;
++        bool rope_interleaved;
+ 
+         Attention(int64_t hidden_size,
+                   int64_t heads,
+                   int64_t head_dim,
+-                  float eps)
+-            : heads(heads), head_dim(head_dim) {
++                  float eps,
++                  bool rope_interleaved)
++            : heads(heads), head_dim(head_dim), rope_interleaved(rope_interleaved) {
+             int64_t inner      = heads * head_dim;
+             blocks["qkv_proj"] = std::make_shared<Linear>(hidden_size, inner * 3, false);
+             blocks["q_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
+@@ -209,8 +275,8 @@ namespace MiniMaxH3 {
+             q                = q_norm->forward(ctx, q);
+             k                = k_norm->forward(ctx, k);
+             if (pe != nullptr) {
+-                q = apply_partial_rope(ctx->ggml_ctx, q, pe);
+-                k = apply_partial_rope(ctx->ggml_ctx, k, pe);
++                q = apply_partial_rope(ctx->ggml_ctx, q, pe, rope_interleaved);
++                k = apply_partial_rope(ctx->ggml_ctx, k, pe, rope_interleaved);
+             } else {
+                 q = attention_layout(ctx->ggml_ctx, q);
+                 k = attention_layout(ctx->ggml_ctx, k);
+@@ -227,6 +293,18 @@ namespace MiniMaxH3 {
+                                               1.f / 128.f);
+             return out_proj->forward(ctx, out);
+         }
++
++        // x: the result of ggml_rms_norm_modulate()
++        ggml_tensor* forward_fused(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta) {
++            auto out_proj = std::dynamic_pointer_cast<Linear>(blocks["out_proj"]);
++            auto qkv      = ConvRotFusion::linear(ctx, std::dynamic_pointer_cast<Linear>(blocks["qkv_proj"]), x, false);
++            if (qkv == nullptr || head_dim != 128 || !out_proj->takes_packed(ctx)) {
++                return nullptr;
++            }
++            auto out = ConvRotFusion::attention(ctx, qkv, std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]),
++                                                std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]), theta, 0);
++            return out == nullptr ? nullptr : out_proj->forward(ctx, out);
++        }
+     };
+ 
+     struct TokenRefinerBlock : public GGMLBlock {
+@@ -236,7 +314,8 @@ namespace MiniMaxH3 {
+             blocks["attn"]  = std::make_shared<Attention>(config.hidden_size,
+                                                          config.num_attention_heads,
+                                                          config.attention_head_dim,
+-                                                         config.qk_norm_eps);
++                                                         config.qk_norm_eps,
++                                                         config.rope_interleaved);
+             blocks["mlp"]   = std::make_shared<MLP>(config.hidden_size, config.ffn_hidden_size);
+         }
+ 
+@@ -270,6 +349,21 @@ namespace MiniMaxH3 {
+         }
+     };
+ 
++    // A layer with a few inputs and some 100000 outputs. The HTP cannot add the bias to such a long row.
++    struct ModulationLinear : public Linear {
++        using Linear::Linear;
++
++        ggml_tensor* forward_split(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t columns) {
++            if (ctx->weight_adapter != nullptr || params["weight"]->type != GGML_TYPE_F32) {
++                return forward(ctx, x);
++            }
++            auto out = ggml_mul_mat(ctx->ggml_ctx, params["weight"], x);
++            out      = ggml_add(ctx->ggml_ctx, ggml_reshape_3d(ctx->ggml_ctx, out, columns, out_features / columns, x->ne[1]),
++                                ggml_reshape_2d(ctx->ggml_ctx, params["bias"], columns, out_features / columns));
++            return ggml_reshape_2d(ctx->ggml_ctx, out, out_features, x->ne[1]);
++        }
++    };
++
+     struct AdaLayerNormModulation : public GGMLBlock {
+         int64_t hidden_size;
+         int expand;
+@@ -286,7 +380,7 @@ namespace MiniMaxH3 {
+               expand(expand),
+               modalities(modalities),
+               apply_silu(apply_silu) {
+-            blocks["linear"] = std::make_shared<Linear>(time_dim,
++            blocks["linear"] = std::make_shared<ModulationLinear>(time_dim,
+                                                         hidden_size * expand * modalities,
+                                                         true,
+                                                         force_f32);
+@@ -296,7 +390,7 @@ namespace MiniMaxH3 {
+             if (apply_silu) {
+                 t_emb = ggml_silu(ctx->ggml_ctx, t_emb);
+             }
+-            return std::dynamic_pointer_cast<Linear>(blocks["linear"])->forward(ctx, t_emb);
++            return std::dynamic_pointer_cast<ModulationLinear>(blocks["linear"])->forward_split(ctx, t_emb, hidden_size);
+         }
+     };
+ 
+@@ -390,7 +484,8 @@ namespace MiniMaxH3 {
+             blocks["attn"]       = std::make_shared<Attention>(config.hidden_size,
+                                                          config.num_attention_heads,
+                                                          config.attention_head_dim,
+-                                                         config.qk_norm_eps);
++                                                         config.qk_norm_eps,
++                                                         config.rope_interleaved);
+             blocks["mlp"]        = std::make_shared<MLP>(config.hidden_size,
+                                                   config.ffn_hidden_size);
+             blocks["adaln_proj"] = std::make_shared<AdaLayerNormModulation>(config.time_embed_dim,
+@@ -401,11 +496,48 @@ namespace MiniMaxH3 {
+                                                                             config.uses_adaln_curves());
+         }
+ 
++        // forward() with the steps around the matmuls done by the matmuls. nullptr if that is not possible.
++        ggml_tensor* forward_fused(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* t_emb, const FusedRows& rows) {
++            auto mods = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"])->forward(ctx, t_emb);
++            if (mods->type != GGML_TYPE_F32) {
++                return nullptr;
++            }
++            auto part = [&](int64_t row, int index) {
++                return ggml_view_1d(ctx->ggml_ctx, mods, config.hidden_size, (row * 6 + index) * config.hidden_size * sizeof(float));
++            };
++            auto norm = [&](const char* name, ggml_tensor* h, int index) {
++                auto layer  = std::dynamic_pointer_cast<RMSNorm>(blocks[name]);
++                auto weight = layer->get_weight(ctx);
++                auto factor = [&](int64_t row) {
++                    return ggml_add(ctx->ggml_ctx, ggml_mul(ctx->ggml_ctx, part(row, index + 1), weight), weight);
++                };
++                return ggml_rms_norm_modulate(ctx->ggml_ctx, h, factor(rows.text_row), part(rows.text_row, index), rows.text_rows,
++                                              factor(rows.image_row), part(rows.image_row, index), layer->get_eps());
++            };
++            auto h = std::dynamic_pointer_cast<Attention>(blocks["attn"])->forward_fused(ctx, norm("norm1", x, 0), rows.theta);
++            if (h == nullptr) {
++                return nullptr;
++            }
++            x = fused_residual(ctx, x, h, part(rows.text_row, 2), rows.text_rows, part(rows.image_row, 2));
++            if (x == nullptr) {
++                return nullptr;
++            }
++            h = std::dynamic_pointer_cast<MLP>(blocks["mlp"])->forward_fused(ctx, norm("norm2", x, 3));
++            return h == nullptr ? nullptr : fused_residual(ctx, x, h, part(rows.text_row, 5), rows.text_rows, part(rows.image_row, 5));
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+                              ggml_tensor* t_emb,
+                              const std::vector<TokenModulationSpan>& segments,
+-                             ggml_tensor* pe) {
++                             ggml_tensor* pe,
++                             const FusedRows& fused = {}) {
++            if (fused.theta != nullptr) {
++                auto out = forward_fused(ctx, x, t_emb, fused);
++                if (out != nullptr) {
++                    return out;
++                }
++            }
+             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
+             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+             auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
+@@ -448,6 +580,27 @@ namespace MiniMaxH3 {
+         }
+     };
+ 
++    static std::array<float, 6> pdd_head_weights(float sigma, float sigma_next) {
++        auto nearest = [](float value) {
++            size_t index = 0;
++            for (size_t i = 1; i < pdd_sigmas.size(); ++i) {
++                if (std::abs(pdd_sigmas[i] - value) < std::abs(pdd_sigmas[index] - value)) {
++                    index = i;
++                }
++            }
++            return index;
++        };
++        const size_t start = std::min(nearest(sigma), pdd_sigmas.size() - 2);
++        const size_t stop  = std::max(nearest(sigma_next), start + 1);
++        std::array<float, 6> weights{};
++        // Comfy checkpoints keep head zero as the base and store offsets in the remaining heads.
++        weights[0] = 1.f;
++        for (size_t i = std::max<size_t>(start, 1); i < stop; ++i) {
++            weights[i] = (pdd_sigmas[i] - pdd_sigmas[i + 1]) / (pdd_sigmas[start] - pdd_sigmas[stop]);
++        }
++        return weights;
++    }
++
+     struct FinalLayer : public GGMLBlock {
+         Config config;
+ 
+@@ -461,19 +614,21 @@ namespace MiniMaxH3 {
+                                                                             1,
+                                                                             !config.uses_adaln_curves(),
+                                                                             config.uses_adaln_curves());
+-            blocks["video_out"]  = std::make_shared<Linear>(config.hidden_size, video_dim, true, true);
+-            blocks["audio_out"]  = std::make_shared<Linear>(config.hidden_size, config.audio_latent_channels, true, true);
++            blocks["video_out"]  = std::make_shared<Linear>(config.hidden_size, video_dim * config.pdd_num_inference_steps, true, true);
++            if (config.audio_latent_channels > 0) {
++                blocks["audio_out"] = std::make_shared<Linear>(config.hidden_size, config.audio_latent_channels, true, true);
++            }
+         }
+ 
+         std::pair<ggml_tensor*, ggml_tensor*> forward(GGMLRunnerContext* ctx,
+                                                       ggml_tensor* x,
+                                                       ggml_tensor* t_emb,
+                                                       const TokenModulationSpan& video,
+-                                                      const TokenModulationSpan& audio) {
++                                                      const TokenModulationSpan& audio,
++                                                      ggml_tensor* head_weights) {
+             auto norm      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm"]);
+             auto adaln     = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
+             auto video_out = std::dynamic_pointer_cast<Linear>(blocks["video_out"]);
+-            auto audio_out = std::dynamic_pointer_cast<Linear>(blocks["audio_out"]);
+             auto mods      = adaln->forward(ctx, t_emb);
+             auto apply     = [&](const TokenModulationSpan& segment) {
+                 auto row   = modulation_row(ctx->ggml_ctx, mods, config.hidden_size, 2, 1, segment.modulation_row);
+@@ -482,8 +637,23 @@ namespace MiniMaxH3 {
+                                     ggml_add(ctx->ggml_ctx, value, ggml_mul(ctx->ggml_ctx, value, row[1])),
+                                     row[0]);
+             };
+-            return {video_out->forward(ctx, apply(video)),
+-                    audio_out->forward(ctx, apply(audio))};
++            auto prediction = video_out->forward(ctx, apply(video));
++            if (config.pdd_num_inference_steps > 1) {
++                // The weights are an input, so the graph (and with it the plan) is the same in every step.
++                GGML_ASSERT(head_weights != nullptr);
++                prediction        = ggml_mul(ctx->ggml_ctx, prediction, head_weights);
++                const int64_t dim = prediction->ne[0] / config.pdd_num_inference_steps;
++                auto blended      = ggml_ext_slice(ctx->ggml_ctx, prediction, 0, 0, dim);
++                for (int64_t i = 1; i < config.pdd_num_inference_steps; ++i) {
++                    blended = ggml_add(ctx->ggml_ctx, blended, ggml_ext_slice(ctx->ggml_ctx, prediction, 0, i * dim, (i + 1) * dim));
++                }
++                prediction = blended;
++            }
++            ggml_tensor* audio_prediction = nullptr;
++            if (config.audio_latent_channels > 0) {
++                audio_prediction = std::dynamic_pointer_cast<Linear>(blocks["audio_out"])->forward(ctx, apply(audio));
++            }
++            return {prediction, audio_prediction};
+         }
+     };
+ 
+@@ -494,7 +664,9 @@ namespace MiniMaxH3 {
+             : config(config) {
+             int64_t video_dim          = config.video_latent_channels * config.patch_t * config.patch_h * config.patch_w;
+             blocks["video_patch_proj"] = std::make_shared<Linear>(video_dim, config.hidden_size, true, true);
+-            blocks["audio_patch_proj"] = std::make_shared<Linear>(config.audio_latent_channels, config.hidden_size, true, true);
++            if (config.audio_latent_channels > 0) {
++                blocks["audio_patch_proj"] = std::make_shared<Linear>(config.audio_latent_channels, config.hidden_size, true, true);
++            }
+             blocks["condition_proj"]   = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
+             if (!config.uses_adaln_curves()) {
+                 blocks["time_embedder"] = std::make_shared<TimeEmbedder>(config.timestep_input_dim,
+@@ -589,9 +761,10 @@ namespace MiniMaxH3 {
+                                                       const std::vector<TokenModulationSpan>& segments,
+                                                       const std::vector<SequenceSegment>& sequence_segments,
+                                                       const TokenModulationSpan& video_segment,
+-                                                      const TokenModulationSpan& audio_segment) {
++                                                      const TokenModulationSpan& audio_segment,
++                                                      ggml_tensor* head_weights,
++                                                      ggml_tensor* theta = nullptr) {
+             auto video_proj = std::dynamic_pointer_cast<Linear>(blocks["video_patch_proj"]);
+-            auto audio_proj = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"]);
+ 
+             std::vector<std::pair<int64_t, int64_t>> condition_video_ranges;
+             ggml_tensor* video_rows = nullptr;
+@@ -637,11 +810,15 @@ namespace MiniMaxH3 {
+                 audio_offset += rows->ne[1];
+                 audio_rows = audio_rows == nullptr ? rows : ggml_concat(ctx->ggml_ctx, audio_rows, rows, 1);
+             }
+-            audio                                          = pack_audio_rows(audio);
+-            std::pair<int64_t, int64_t> target_audio_range = {audio_offset, audio_offset + audio->ne[1]};
+-            audio_rows                                     = audio_rows == nullptr ? audio : ggml_concat(ctx->ggml_ctx, audio_rows, audio, 1);
+-            auto audio_embeds                              = audio_proj->forward(ctx, audio_rows);
+-            context                                        = refine_context(ctx, context);
++            std::pair<int64_t, int64_t> target_audio_range{};
++            ggml_tensor* audio_embeds = nullptr;
++            if (audio != nullptr) {
++                audio              = pack_audio_rows(audio);
++                target_audio_range = {audio_offset, audio_offset + audio->ne[1]};
++                audio_rows         = audio_rows == nullptr ? audio : ggml_concat(ctx->ggml_ctx, audio_rows, audio, 1);
++                audio_embeds       = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"])->forward(ctx, audio_rows);
++            }
++            context = refine_context(ctx, context);
+ 
+             ggml_tensor* h = nullptr;
+             auto append    = [&](ggml_tensor* value) {
+@@ -682,16 +859,20 @@ namespace MiniMaxH3 {
+                                         curve_upper_indices,
+                                         curve_fractions);
+             auto pe    = build_rope(ctx, position_ids);
++            FusedRows fused;
++            if (theta != nullptr && segments.size() == 2 && segments[0].start == 0 && segments[0].end == segments[1].start && segments[1].end == h->ne[1]) {
++                fused = {theta, segments[0].end, segments[0].modulation_row, segments[1].modulation_row};
++            }
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
+-                h          = block->forward(ctx, h, t_emb, segments, pe);
++                h          = block->forward(ctx, h, t_emb, segments, pe, fused);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),
+                                                    "hidden_states");
+             }
+ 
+             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
+-            auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment);
++            auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment, head_weights);
+             auto video_out   = DiT::unpatchify_3d(ctx->ggml_ctx,
+                                                   output.first,
+                                                   video->ne[2] / config.patch_t,
+@@ -701,6 +882,10 @@ namespace MiniMaxH3 {
+                                                   config.patch_h,
+                                                   config.patch_w,
+                                                   true);
++            video_out        = ggml_ext_scale(ctx->ggml_ctx, video_out, -1.f);
++            if (audio == nullptr) {
++                return {video_out, nullptr};
++            }
+             auto audio_out   = ggml_reshape_4d(ctx->ggml_ctx,
+                                                output.second,
+                                                config.audio_latent_channels,
+@@ -708,7 +893,6 @@ namespace MiniMaxH3 {
+                                                2,
+                                                audio->ne[2]);
+             audio_out        = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, audio_out, 1, 2, 0, 3));
+-            video_out        = ggml_ext_scale(ctx->ggml_ctx, video_out, -1.f);
+             audio_out        = ggml_ext_scale(ctx->ggml_ctx, audio_out, -1.f);
+             return {video_out, audio_out};
+         }
+@@ -788,7 +972,7 @@ namespace MiniMaxH3 {
+         int64_t run_start = 0;
+         int current_tag   = text_tags.empty() ? 1 : text_tags[0];
+         for (int64_t i = 1; i <= text_len; ++i) {
+-            int tag = i < text_len && !text_tags.empty() ? text_tags[i] : -1;
++            int tag = i < text_len ? (text_tags.empty() ? 1 : text_tags[i]) : -1;
+             if (i == text_len || tag != current_tag) {
+                 layout.segments.push_back({run_start,
+                                            i,
+@@ -914,16 +1098,14 @@ namespace MiniMaxH3 {
+             }
+         }
+ 
+-        int64_t audio_start = row;
+-        append_audio_positions(audio_t, cursor, w_axis.front(), w_axis.back());
+-        layout.audio_segment = {audio_start, row + audio_t * 2, audio_time_row};
+-        layout.sequence_segments.push_back({audio_start,
+-                                            row + audio_t * 2,
+-                                            SequenceKind::TARGET_AUDIO});
+-        layout.segments.push_back({audio_start,
+-                                   row + audio_t * 2,
+-                                   audio_time_row * 3 + 2});
+-        row += audio_t * 2;
++        if (audio_t > 0) {
++            int64_t audio_start = row;
++            append_audio_positions(audio_t, cursor, w_axis.front(), w_axis.back());
++            layout.audio_segment = {audio_start, row + audio_t * 2, audio_time_row};
++            layout.sequence_segments.push_back({audio_start, row + audio_t * 2, SequenceKind::TARGET_AUDIO});
++            layout.segments.push_back({audio_start, row + audio_t * 2, audio_time_row * 3 + 2});
++            row += audio_t * 2;
++        }
+ 
+         int64_t video_start = row;
+         for (int64_t t = 0; t < latent_t; ++t) {
+@@ -951,6 +1133,8 @@ namespace MiniMaxH3 {
+         sd::Tensor<float> video_input_cache;
+         sd::Tensor<float> audio_input_cache;
+         sd::Tensor<float> position_input_cache;
++        sd::Tensor<float> theta_input_cache;
++        sd::Tensor<float> head_weight_input_cache;
+         sd::Tensor<float> timestep_feature_input_cache;
+         sd::Tensor<int32_t> curve_index_input_cache;
+         sd::Tensor<int32_t> curve_upper_index_input_cache;
+@@ -1027,15 +1211,16 @@ namespace MiniMaxH3 {
+                                  const std::vector<MiniMaxH3ReferenceBlock>& reference_blocks,
+                                  int audio_length,
+                                  float video_shift,
+-                                 float audio_shift) {
++                                 float audio_shift,
++                                 float video_sigma_next) {
+             auto split        = split_av_latents(packed, audio_length);
+             video_input_cache = std::move(split.first);
+             audio_input_cache = std::move(split.second);
+-            GGML_ASSERT(!audio_input_cache.empty());
++            GGML_ASSERT(!audio_input_cache.empty() || config.audio_latent_channels == 0);
+             GGML_ASSERT(!context_tensor.empty());
+ 
+             auto video         = make_input(video_input_cache);
+-            auto audio_carrier = make_input(audio_input_cache);
++            auto audio_carrier = config.audio_latent_channels > 0 ? make_input(audio_input_cache) : nullptr;
+             auto context       = make_input(context_tensor);
+             std::vector<ggml_tensor*> condition_inputs;
+             condition_inputs.reserve(condition_videos.size());
+@@ -1055,7 +1240,7 @@ namespace MiniMaxH3 {
+             float t_a         = 1.f - sigma_a;
+             // The sampler carries c_a = (sigma_v / sigma_a) * x_a so the packed
+             // latent follows one sigma schedule. Restore x_a for the H3 network.
+-            auto audio  = ggml_ext_scale(compute_ctx, audio_carrier, sigma_a / sigma_v);
++            auto audio  = audio_carrier == nullptr ? nullptr : ggml_ext_scale(compute_ctx, audio_carrier, sigma_a / sigma_v);
+             auto layout = build_layout(context_tensor.shape()[1],
+                                        video_input_cache.shape()[2],
+                                        video_input_cache.shape()[1],
+@@ -1074,6 +1259,24 @@ namespace MiniMaxH3 {
+                 layout.positions);
+             auto positions = make_input(position_input_cache);
+ 
++            // The angles for the fused steps: [cos, -sin, sin, cos] for each pair of columns, the last ones at rest.
++            ggml_tensor* theta = nullptr;
++            auto fusion_ctx    = get_context();
++            if (ConvRotFusion::enabled(&fusion_ctx) && config.rope_interleaved && config.attention_head_dim == 128 && config.rope_inv_freq_len == 16) {
++                const int64_t length = position_input_cache.shape()[1];
++                theta_input_cache    = sd::Tensor<float>({2, 2, 64, length});
++                float* out           = theta_input_cache.data();
++                for (int64_t row = 0; row < length; ++row) {
++                    for (int pair = 0; pair < 64; ++pair, out += 4) {
++                        const float angle = pair < 48 ? layout.positions[row * 3 + pair / 16] * std::pow(10000.f, -(pair % 16) / 16.f) : 0.f;
++                        out[0] = out[3] = std::cos(angle);
++                        out[2]          = std::sin(angle);
++                        out[1]          = -out[2];
++                    }
++                }
++                theta = make_input(theta_input_cache);
++            }
++
+             ggml_tensor* timestep_features   = nullptr;
+             ggml_tensor* curve_indices       = nullptr;
+             ggml_tensor* curve_upper_indices = nullptr;
+@@ -1113,6 +1316,19 @@ namespace MiniMaxH3 {
+                 timestep_features = make_input(timestep_feature_input_cache);
+             }
+ 
++            // One weight for each column of the video output, which holds the prediction heads side by side.
++            ggml_tensor* head_weights = nullptr;
++            if (config.pdd_num_inference_steps > 1) {
++                GGML_ASSERT(std::isfinite(video_sigma_next));
++                const auto weights      = pdd_head_weights(sigma_v, video_sigma_next);
++                const int64_t dim       = config.video_latent_channels * config.patch_t * config.patch_h * config.patch_w;
++                head_weight_input_cache = sd::Tensor<float>({dim * config.pdd_num_inference_steps});
++                for (int64_t i = 0; i < dim * config.pdd_num_inference_steps; ++i) {
++                    head_weight_input_cache.data()[i] = weights[i / dim];
++                }
++                head_weights = make_input(head_weight_input_cache);
++            }
++
+             auto runner_ctx = get_context();
+             auto output     = model.forward(&runner_ctx,
+                                             video,
+@@ -1128,14 +1344,18 @@ namespace MiniMaxH3 {
+                                             layout.segments,
+                                             layout.sequence_segments,
+                                             layout.video_segment,
+-                                            layout.audio_segment);
++                                            layout.audio_segment,
++                                            head_weights,
++                                            theta);
+             // Convert the model's audio velocity to d(c_a) / d(sigma_v).
+-            output.second = ggml_add(compute_ctx,
+-                                     ggml_ext_scale(compute_ctx, audio, 1.f - audio_scale),
+-                                     ggml_ext_scale(compute_ctx,
+-                                                    output.second,
+-                                                    1.f + (audio_scale - 1.f) * sigma_a));
+-            auto merged   = merge_av_latents(compute_ctx, output.first, output.second);
++            if (output.second != nullptr) {
++                output.second = ggml_add(compute_ctx,
++                                         ggml_ext_scale(compute_ctx, audio, 1.f - audio_scale),
++                                         ggml_ext_scale(compute_ctx,
++                                                        output.second,
++                                                        1.f + (audio_scale - 1.f) * sigma_a));
++            }
++            auto merged   = output.second == nullptr ? output.first : merge_av_latents(compute_ctx, output.first, output.second);
+             auto graph    = new_graph_custom(H3_GRAPH_SIZE);
+             ggml_build_forward_expand(graph, merged);
+             return graph;
+@@ -1166,7 +1386,8 @@ namespace MiniMaxH3 {
+                                    reference_blocks,
+                                    extra->audio_length,
+                                    extra->video_sigma_shift,
+-                                   extra->audio_sigma_shift);
++                                   extra->audio_sigma_shift,
++                                   extra->video_sigma_next);
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph,
+                                                                        n_threads,
+diff --git a/src/model/diffusion/minimax_h3_refiner.cpp b/src/model/diffusion/minimax_h3_refiner.cpp
+new file mode 100644
+index 0000000..21dedae
+--- /dev/null
++++ b/src/model/diffusion/minimax_h3_refiner.cpp
+@@ -0,0 +1,259 @@
++#include "model/diffusion/minimax_h3_refiner.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++#include "core/util.h"
++#include "json.hpp"
++
++namespace MiniMaxH3 {
++    static const std::string PREFIX = "model.diffusion_model.";
++    static constexpr int GROUP      = 256;  // of the rotation, as in the other blocks
++
++    // One of the matrices to convert: `rows` rows of `width` BF16 values.
++    struct RefinerWeight {
++        std::string layer;
++        int64_t width          = 0;
++        int64_t rows           = 0;
++        uint64_t source_offset = 0;
++        uint64_t weight_offset = 0;  // in the new file
++        uint64_t scale_offset  = 0;
++    };
++
++    // The orthonormal rotation of ConvRot: a radix-4 transform with the matrix that ggml_convrot() uses, which is its own
++    // inverse. Only additions after an exact scaling by 1/16, so that all compilers give the same bits.
++    static void rotate_groups(float* values, int64_t width) {
++        for (int64_t i = 0; i < width; ++i) {
++            values[i] *= 1.f / 16.f;
++        }
++        for (int step = 1; step < GROUP; step *= 4) {
++            for (int64_t base = 0; base < width; base += 4 * step) {
++                float* p0 = values + base;
++                float* p1 = p0 + step;
++                float* p2 = p1 + step;
++                float* p3 = p2 + step;
++                for (int i = 0; i < step; ++i) {
++                    const float a = p0[i], b = p1[i], c = p2[i], d = p3[i];
++                    p0[i] = a + b + c - d;
++                    p1[i] = a + b - c + d;
++                    p2[i] = a - b + c + d;
++                    p3[i] = -a + b + c + d;
++                }
++            }
++        }
++    }
++
++    // One row to signed 4 bit with one scale, low nibble first.
++    static float quantize_row(const uint16_t* source, std::vector<float>& values, uint8_t* packed, int64_t width) {
++        for (int64_t i = 0; i < width; ++i) {
++            const uint32_t bits = static_cast<uint32_t>(source[i]) << 16;
++            memcpy(&values[i], &bits, sizeof(bits));
++        }
++        rotate_groups(values.data(), width);
++        float largest = 0.f;
++        for (int64_t i = 0; i < width; ++i) {
++            largest = std::fmax(largest, std::fabs(values[i]));
++        }
++        const float scale = std::max(largest / 7.f, 1e-30f);
++        auto level        = [&](int64_t i) {
++            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::nearbyint(values[i] / scale)), -7, 7) & 15);
++        };
++        for (int64_t i = 0; i < width; i += 2) {
++            packed[i / 2] = static_cast<uint8_t>(level(i) | (level(i + 1) << 4));
++        }
++        return scale;
++    }
++
++    // Tells apart the models that the new file may have been made from.
++    static std::string fingerprint(const std::string& path) {
++        std::error_code error;
++        const auto size = std::filesystem::file_size(std::filesystem::u8path(path), error);
++        std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
++        std::vector<char> head(1024 * 1024);
++        file.read(head.data(), head.size());
++        uint64_t hash = 14695981039346656037ull;
++        for (std::streamsize i = 0; i < file.gcount(); ++i) {
++            hash = (hash ^ static_cast<uint8_t>(head[i])) * 1099511628211ull;
++        }
++        return error ? std::string() : std::to_string(size) + "-" + std::to_string(hash);
++    }
++
++    static nlohmann::json read_header(const std::filesystem::path& path) {
++        std::ifstream file(path, std::ios::binary);
++        uint64_t size = 0;
++        file.read(reinterpret_cast<char*>(&size), sizeof(size));
++        if (!file || size > 1024 * 1024) {
++            return {};
++        }
++        std::string text(size, '\0');
++        file.read(text.data(), size);
++        return file ? nlohmann::json::parse(text, nullptr, false) : nlohmann::json();
++    }
++
++    static bool is_made_from(const std::filesystem::path& path, const std::string& source, uint64_t expected_size) {
++        std::error_code error;
++        if (!std::filesystem::exists(path, error) || std::filesystem::file_size(path, error) != expected_size || error) {
++            return false;
++        }
++        const auto header = read_header(path);
++        const auto meta   = header.is_object() ? header.find("__metadata__") : header.end();
++        return header.is_object() && meta != header.end() && meta->is_object() && meta->value("source", "") == source;
++    }
++
++    static bool convert(const std::string& model_path, const std::filesystem::path& target, const std::string& header, const std::vector<RefinerWeight>& weights, uint64_t total_size, int n_threads) {
++        {
++            std::ofstream file(target, std::ios::binary | std::ios::trunc);
++            const uint64_t size = header.size();
++            file.write(reinterpret_cast<const char*>(&size), sizeof(size));
++            file.write(header.data(), header.size());
++            file.close();
++            std::error_code error;
++            std::filesystem::resize_file(target, total_size, error);
++            if (!file || error) {
++                return false;
++            }
++        }
++        constexpr int64_t ROWS = 128;  // per piece of work
++        struct Piece {
++            const RefinerWeight* weight;
++            int64_t row;
++        };
++        std::vector<Piece> pieces;
++        for (const auto& weight : weights) {
++            for (int64_t row = 0; row < weight.rows; row += ROWS) {
++                pieces.push_back({&weight, row});
++            }
++        }
++        std::atomic<size_t> next{0};
++        std::atomic<bool> failed{false};
++        std::vector<std::thread> workers;
++        for (int t = 0; t < std::max(1, n_threads); ++t) {
++            workers.emplace_back([&] {
++                std::ifstream in(std::filesystem::u8path(model_path), std::ios::binary);
++                std::fstream out(target, std::ios::binary | std::ios::in | std::ios::out);
++                std::vector<uint16_t> source;
++                std::vector<uint8_t> packed;
++                std::vector<float> values, scales;
++                for (size_t i; !failed && (i = next.fetch_add(1)) < pieces.size();) {
++                    const RefinerWeight& weight = *pieces[i].weight;
++                    const int64_t row           = pieces[i].row;
++                    const int64_t rows          = std::min(ROWS, weight.rows - row);
++                    source.resize(rows * weight.width);
++                    packed.resize(rows * weight.width / 2);
++                    values.resize(weight.width);
++                    scales.resize(rows);
++                    in.seekg(weight.source_offset + row * weight.width * sizeof(uint16_t));
++                    in.read(reinterpret_cast<char*>(source.data()), source.size() * sizeof(uint16_t));
++                    if (!in) {
++                        failed = true;
++                        break;
++                    }
++                    for (int64_t r = 0; r < rows; ++r) {
++                        scales[r] = quantize_row(source.data() + r * weight.width, values, packed.data() + r * weight.width / 2, weight.width);
++                    }
++                    out.seekp(weight.weight_offset + row * weight.width / 2);
++                    out.write(reinterpret_cast<const char*>(packed.data()), packed.size());
++                    out.seekp(weight.scale_offset + row * sizeof(float));
++                    out.write(reinterpret_cast<const char*>(scales.data()), scales.size() * sizeof(float));
++                }
++                out.close();
++                if (!out) {
++                    failed = true;
++                }
++            });
++        }
++        for (auto& worker : workers) {
++            worker.join();
++        }
++#ifndef _WIN32
++        // The new name must not reach the storage before the data does.
++        if (!failed) {
++            const int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC);
++            failed       = fd < 0 || fsync(fd) != 0;
++            if (fd >= 0) {
++                close(fd);
++            }
++        }
++#endif
++        return !failed;
++    }
++
++    std::string int4_token_refiner(const std::string& model_path, const String2TensorStorage& tensors, int n_threads) {
++        const auto main_block = tensors.find(PREFIX + "blocks.0.attn.qkv_proj.weight");
++        if (tensors.count(PREFIX + "adaln_t_table") == 0 || main_block == tensors.end() || main_block->second.w4_convrot_kind == 0) {
++            return {};
++        }
++        std::vector<RefinerWeight> weights;
++        for (const auto& [name, tensor] : tensors) {
++            if (!starts_with(name, PREFIX + "token_refiner.blocks.") || !ends_with(name, ".weight") || tensor.type != GGML_TYPE_BF16 ||
++                tensor.n_dims != 2 || tensor.ne[0] % GROUP != 0 || tensor.index_in_zip >= 0) {
++                continue;
++            }
++            RefinerWeight weight;
++            weight.layer         = name.substr(PREFIX.size(), name.size() - PREFIX.size() - std::string(".weight").size());
++            weight.width         = tensor.ne[0];
++            weight.rows          = tensor.ne[1];
++            weight.source_offset = tensor.offset;
++            weights.push_back(std::move(weight));
++        }
++        const std::string source = weights.empty() ? std::string() : fingerprint(model_path);
++        if (source.empty()) {
++            return {};
++        }
++
++        nlohmann::json layers = nlohmann::json::object();
++        nlohmann::json header = nlohmann::json::object();
++        uint64_t offset       = 0;
++        auto add              = [&](const std::string& name, const char* type, std::vector<int64_t> shape, uint64_t size) {
++            header[name] = {{"dtype", type}, {"shape", std::move(shape)}, {"data_offsets", {offset, offset + size}}};
++            offset += size;
++            return offset - size;
++        };
++        for (auto& weight : weights) {
++            layers[weight.layer] = {{"format", "convrot_w4a4"}, {"convrot_groupsize", GROUP}};
++            weight.weight_offset = add(weight.layer + ".weight", "I8", {weight.rows, weight.width / 2}, weight.rows * weight.width / 2);
++            weight.scale_offset  = add(weight.layer + ".weight_scale", "F32", {weight.rows}, weight.rows * sizeof(float));
++        }
++        header["__metadata__"] = {{"_quantization_metadata", nlohmann::json{{"format_version", "1.0"}, {"layers", layers}}.dump()}, {"source", source}};
++        std::string text       = header.dump();
++        text.resize((text.size() + 7) / 8 * 8, ' ');
++        for (auto& weight : weights) {
++            weight.weight_offset += sizeof(uint64_t) + text.size();
++            weight.scale_offset += sizeof(uint64_t) + text.size();
++        }
++        const uint64_t total_size = sizeof(uint64_t) + text.size() + offset;
++
++        const auto model  = std::filesystem::u8path(model_path);
++        const auto target = model.parent_path() / (model.stem().u8string() + "-refiner.safetensors");
++        const auto part   = std::filesystem::path(target).concat(".tmp");
++        if (is_made_from(target, source, total_size)) {
++            return target.u8string();
++        }
++        LOG_INFO("converting the token refiner to INT4, only once");
++        const int64_t start = ggml_time_ms();
++        std::error_code error;
++        const bool converted = convert(model_path, part, text, weights, total_size, n_threads);
++        if (converted) {
++            std::filesystem::rename(part, target, error);
++        }
++        if (!converted || error) {
++            LOG_WARN("the INT4 token refiner could not be written to '%s'", target.u8string().c_str());
++            std::filesystem::remove(part, error);
++            return {};
++        }
++        LOG_INFO("[timing] token refiner converted: %zu MiB in %.1fs", static_cast<size_t>(total_size) >> 20, (ggml_time_ms() - start) / 1000.0);
++        return target.u8string();
++    }
++}  // namespace MiniMaxH3
+diff --git a/src/model/diffusion/minimax_h3_refiner.h b/src/model/diffusion/minimax_h3_refiner.h
+new file mode 100644
+index 0000000..9d00efe
+--- /dev/null
++++ b/src/model/diffusion/minimax_h3_refiner.h
+@@ -0,0 +1,16 @@
++#ifndef __SD_MODEL_DIFFUSION_MINIMAX_H3_REFINER_H__
++#define __SD_MODEL_DIFFUSION_MINIMAX_H3_REFINER_H__
++
++#include <string>
++
++#include "model.h"
++
++namespace MiniMaxH3 {
++    // The published INT4 files of MiniMax-H3-Image keep the token refiner in 16 bit: 1.5 GB for two of the 52 blocks.
++    // Writes it once in the INT4 format of the other blocks to a small file beside the model and returns the path of that
++    // file, to be loaded after the model. Empty if there is nothing to do, or if the file cannot be written: the model
++    // works without it, but needs more memory.
++    std::string int4_token_refiner(const std::string& model_path, const String2TensorStorage& tensors, int n_threads);
++}  // namespace MiniMaxH3
++
++#endif  // __SD_MODEL_DIFFUSION_MINIMAX_H3_REFINER_H__
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+index c2fee7b..e19fbcd 100644
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -116,6 +116,7 @@ struct MiniMaxH3DiffusionExtra {
+     int audio_length                                              = 0;
+     float video_sigma_shift                                       = 12.f;
+     float audio_sigma_shift                                       = 3.f;
++    float video_sigma_next                                        = NAN;
+ };
+ 
+ struct MiniT2IDiffusionExtra {
+diff --git a/src/model/te/clipproj_connector.hpp b/src/model/te/clipproj_connector.hpp
+new file mode 100644
+index 0000000..b129fce
+--- /dev/null
++++ b/src/model/te/clipproj_connector.hpp
+@@ -0,0 +1,143 @@
++#ifndef __SD_MODEL_TE_CLIPPROJ_CONNECTOR_HPP__
++#define __SD_MODEL_TE_CLIPPROJ_CONNECTOR_HPP__
++
++#include "core/ggml_extend.h"
++#include "core/ggml_runner.h"
++#include "model/common/ggml_block.hpp"
++
++struct ClipProjMLP : public UnaryBlock {
++    ClipProjMLP(int64_t input_dim, int64_t hidden_dim, int64_t output_dim) {
++        blocks["0"] = std::shared_ptr<GGMLBlock>(new Linear(input_dim, hidden_dim));
++        blocks["2"] = std::shared_ptr<GGMLBlock>(new Linear(hidden_dim, output_dim));
++    }
++
++    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++        auto layer0 = std::dynamic_pointer_cast<Linear>(blocks["0"]);
++        auto layer2 = std::dynamic_pointer_cast<Linear>(blocks["2"]);
++
++        x = layer0->forward(ctx, x);
++        x = ggml_ext_gelu(ctx->ggml_ctx, x, true);
++        x = layer2->forward(ctx, x);
++        return x;
++    }
++};
++
++struct ClipProjConnector : public UnaryBlock {
++    int64_t input_dim  = 2560;
++    int64_t output_dim = 5120;
++    bool has_linear    = true;
++    bool has_mlp       = false;
++    bool has_sink      = true;
++
++    int64_t mlp_hidden = 0;
++
++    void config_from_weights(const String2TensorStorage& tensor_storage_map = {}) {
++        static constexpr const char* prefix = "text_encoders.connector";
++
++        has_linear = false;
++        has_mlp    = false;
++        has_sink   = false;
++        for (const auto& [name, tensor_storage] : tensor_storage_map) {
++            if (!starts_with(name, prefix)) {
++                continue;
++            }
++            if (name.find("W") != std::string::npos) {
++                has_linear = true;
++            }
++            if (name.find("mlp.0.bias") != std::string::npos) {
++                has_mlp    = true;
++                mlp_hidden = tensor_storage.ne[0];
++            }
++            // optional in the original code, but always present in the model weights...
++            if (name.find("sink_out") != std::string::npos) {
++                has_sink = true;
++            }
++        }
++    }
++
++    ClipProjConnector(int64_t input_dim = 2560, int64_t output_dim = 5120, const String2TensorStorage& tensor_storage_map = {}) : input_dim(input_dim), output_dim(output_dim) {
++        config_from_weights(tensor_storage_map);
++        if (has_mlp) {
++            if (mlp_hidden <= 0) {
++                throw std::runtime_error("Cannot find hidden size for ClipProj mlp");
++            }
++            blocks["mlp"] = std::shared_ptr<GGMLBlock>(new ClipProjMLP(input_dim, mlp_hidden, output_dim));
++        }
++    }
++
++    void init_params(ggml_context* ctx,
++                     const String2TensorStorage& tensor_storage_map = {},
++                     const std::string prefix                       = "") override {
++        if (has_linear) {
++            params["W"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, output_dim, input_dim);
++        }
++        for (const auto* name : {"mean_in", "std_in"}) {
++            params[name] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, input_dim);
++        }
++        for (const auto* name : {"mean_out", "std_out"}) {
++            params[name] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_dim);
++        }
++        if (has_sink) {
++            params["sink_out"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_dim);
++        }
++    }
++
++    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++        auto x_std = ggml_div(ctx->ggml_ctx, ggml_sub(ctx->ggml_ctx, x, params["mean_in"]), params["std_in"]);
++        if (has_linear) {
++            auto projW = params["W"];
++            projW      = ggml_cont(ctx->ggml_ctx, ggml_transpose(ctx->ggml_ctx, projW));
++            x          = ggml_mul_mat(ctx->ggml_ctx, projW, x_std);
++        }
++        if (has_mlp) {
++            auto mlp   = std::dynamic_pointer_cast<ClipProjMLP>(blocks["mlp"]);
++            auto x_mlp = mlp->forward(ctx, x_std);
++            x          = has_linear ? ggml_add_inplace(ctx->ggml_ctx, x, x_mlp) : x_mlp;
++        }
++        x = ggml_add(ctx->ggml_ctx, ggml_mul(ctx->ggml_ctx, x, params["std_out"]), params["mean_out"]);
++        if (has_sink) {
++            auto sink = ggml_repeat(ctx->ggml_ctx, params["sink_out"], ggml_ext_slice(ctx->ggml_ctx, x, 1, 0, 1));
++            if (x->ne[1] == 1) {
++                return sink;
++            }
++            return ggml_concat(ctx->ggml_ctx, sink, ggml_ext_slice(ctx->ggml_ctx, x, 1, 1, x->ne[1]), 1);
++        } else {
++            return x;
++        }
++    }
++};
++
++struct ClipProjConnectorRunner : public GGMLRunner {
++    ClipProjConnector model;
++    static constexpr const char* prefix = "text_encoders.connector";
++
++    ClipProjConnectorRunner(ggml_backend_t backend,
++                            int64_t input_dim,
++                            int64_t output_dim,
++                            const String2TensorStorage& tensor_storage_map,
++                            std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
++        : GGMLRunner(backend, weight_manager), model(input_dim, output_dim, tensor_storage_map) {
++        model.init(params_ctx, tensor_storage_map, prefix);
++    }
++
++    std::string get_desc() override {
++        return "clipproj_text_connector";
++    }
++
++    void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {
++        model.get_param_tensors(tensors, prefix);
++    }
++
++    sd::Tensor<float> compute(int n_threads, const sd::Tensor<float>& hidden_states) {
++        auto get_graph = [&]() {
++            auto gf         = ggml_new_graph(compute_ctx);
++            auto x          = make_input(hidden_states);
++            auto runner_ctx = get_context();
++            ggml_build_forward_expand(gf, model.forward(&runner_ctx, x));
++            return gf;
++        };
++        return take_or_empty(GGMLRunner::compute(get_graph, n_threads, false));
++    }
++};
++
++#endif  // __SD_MODEL_TE_CLIPPROJ_CONNECTOR_HPP__
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+index ec65fa3..bc217b8 100644
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -18,6 +18,32 @@ namespace MiniMaxH3VAE {
+ 
+     constexpr int H3_VIDEO_VAE_GRAPH_SIZE = 262144;
+ 
++    // The video VAE has 36 layers of width 2048 and four frames per latent. The image VAE has 24 layers of width
++    // 1024 and a 2D position encoding.
++    struct MiniMaxH3VAEConfig {
++        int num_layers      = 36;
++        int patch_size_t    = 4;
++        int hidden_size     = 2048;
++        bool vit_decoder_2d = false;
++
++        static MiniMaxH3VAEConfig detect_from_weights(const String2TensorStorage& tensors, const std::string& prefix) {
++            MiniMaxH3VAEConfig config;
++            auto embedder = tensors.find(prefix + ".decoder.x_embedder.weight");
++            auto proj     = tensors.find(prefix + ".decoder.proj_out.weight");
++            if (embedder != tensors.end() && proj != tensors.end()) {
++                config.hidden_size  = static_cast<int>(embedder->second.ne[1]);
++                config.patch_size_t = static_cast<int>(proj->second.ne[1] / (3 * 16 * 16));
++                int layers          = 0;
++                while (tensors.count(prefix + ".decoder.transformer_blocks." + std::to_string(layers) + ".scale1")) {
++                    ++layers;
++                }
++                config.num_layers = layers > 0 ? layers : config.num_layers;
++            }
++            config.vit_decoder_2d = config.patch_size_t == 1 && config.hidden_size == 1024;
++            return config;
++        }
++    };
++
+     struct CausalConv3d : public Conv3d {
+         std::tuple<int, int, int> temporal_padding;
+ 
+@@ -244,24 +270,57 @@ namespace MiniMaxH3VAE {
+         return ggml_concat(ctx, rotated, tail, 0);
+     }
+ 
++    // Inputs of the fused QK norm and rotation: angles for all pairs of columns, those that are not rotated at
++    // rest, and weights of one, as the norm here has none. Null for the steps one by one.
++    struct FusedRope {
++        ggml_tensor* theta = nullptr;
++        ggml_tensor* ones  = nullptr;
++    };
++
+     struct DecoderAttention : public GGMLBlock {
+-        static constexpr int num_head = 32;
+         static constexpr int head_dim = 64;
+-        static constexpr int dim      = num_head * head_dim;
++        int dim;
++        int num_head;
+ 
+-        DecoderAttention() {
++        explicit DecoderAttention(int dim)
++            : dim(dim), num_head(dim / head_dim) {
+             blocks["to_qkv"] = std::make_shared<Linear>(dim, dim * 3, true);
+             blocks["to_out"] = std::make_shared<Linear>(dim, dim, true);
+         }
+ 
++        // Null if the backend cannot do it.
++        static ggml_tensor* normalize_and_rotate(GGMLRunnerContext* ctx, ggml_tensor* qkv, int index, const FusedRope& fused) {
++            auto x = ggml_view_3d(ctx->ggml_ctx, qkv, head_dim, qkv->ne[1], qkv->ne[2], qkv->nb[1], qkv->nb[2], index * head_dim * qkv->nb[0]);
++            x      = ggml_qknorm_rope_ext(ctx->ggml_ctx, x, fused.ones, fused.theta, 1e-5f, true, GGML_TYPE_F16);
++            ggml_qknorm_rope_set_quarters(x);
++            ggml_qknorm_rope_set_fast(x, sd_fast_kernel_enabled("LOCALDREAM_FAST_QKNORM"));
++            return ggml_backend_supports_op(ctx->backend, x) ? x : nullptr;
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+-                             ggml_tensor* pe) {
++                             ggml_tensor* pe,
++                             const FusedRope& fused) {
+             auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
+             auto to_out         = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
+             auto qkv_projection = to_qkv->forward(ctx, x);
+             int64_t sequence    = x->ne[1];
+             int64_t batch_size  = x->ne[2] * x->ne[3];
++            if (fused.theta != nullptr && batch_size == 1 && ctx->flash_attn_enabled) {
++                auto qkv = ggml_reshape_3d(ctx->ggml_ctx, qkv_projection, 3 * head_dim, num_head, sequence);
++                auto q   = normalize_and_rotate(ctx, qkv, 0, fused);
++                auto k   = normalize_and_rotate(ctx, qkv, 1, fused);
++                auto v   = ggml_view_3d(ctx->ggml_ctx, qkv, head_dim, num_head, sequence, qkv->nb[1], qkv->nb[2], 2 * head_dim * qkv->nb[0]);
++                if (q != nullptr && k != nullptr) {
++                    auto out = ggml_flash_attn_ext(ctx->ggml_ctx, q, k, ggml_permute(ctx->ggml_ctx, v, 0, 2, 1, 3), nullptr,
++                                                   1.f / sqrtf(static_cast<float>(head_dim)), 0, 0);
++                    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
++                    ggml_flash_attn_ext_set_fast(out, true);
++                    if (ggml_backend_supports_op(ctx->backend, out)) {
++                        return to_out->forward(ctx, ggml_reshape_3d(ctx->ggml_ctx, out, dim, sequence, 1));
++                    }
++                }
++            }
+             qkv_projection      = ggml_reshape_4d(ctx->ggml_ctx,
+                                                   qkv_projection,
+                                                   3 * head_dim,
+@@ -305,18 +364,22 @@ namespace MiniMaxH3VAE {
+     };
+ 
+     struct DecoderFeedForward : public GGMLBlock {
+-        static constexpr int dim       = 2048;
+-        static constexpr int kInnerDim = dim * 4;
+-
+-        DecoderFeedForward() {
+-            blocks["w1"] = std::make_shared<Linear>(dim, kInnerDim * 2, true);
+-            blocks["w2"] = std::make_shared<Linear>(kInnerDim, dim, true);
++        explicit DecoderFeedForward(int dim) {
++            blocks["w1"] = std::make_shared<Linear>(dim, dim * 8, true);
++            blocks["w2"] = std::make_shared<Linear>(dim * 4, dim, true);
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+-            auto w1   = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
+-            auto w2   = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
+-            auto gate = ggml_ext_chunk(ctx->ggml_ctx, w1->forward(ctx, x), 2, 0);
++            auto w1 = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
++            auto w2 = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
++            x       = w1->forward(ctx, x);
++            if (ctx->backend != nullptr && sd_fast_kernel_enabled("LOCALDREAM_FAST_FUSE")) {
++                auto activated = ggml_swiglu(ctx->ggml_ctx, x);
++                if (ggml_backend_supports_op(ctx->backend, activated)) {
++                    return w2->forward(ctx, activated);
++                }
++            }
++            auto gate = ggml_ext_chunk(ctx->ggml_ctx, x, 2, 0);
+             return w2->forward(ctx,
+                                ggml_mul(ctx->ggml_ctx,
+                                         ggml_silu(ctx->ggml_ctx, gate[0]),
+@@ -325,13 +388,14 @@ namespace MiniMaxH3VAE {
+     };
+ 
+     struct DecoderBlock : public GGMLBlock {
+-        static constexpr int dim = 2048;
++        int dim;
+ 
+-        DecoderBlock() {
++        explicit DecoderBlock(int dim)
++            : dim(dim) {
+             blocks["norm1"] = std::make_shared<RMSNorm>(dim, 1e-5f);
+-            blocks["attn"]  = std::make_shared<DecoderAttention>();
++            blocks["attn"]  = std::make_shared<DecoderAttention>(dim);
+             blocks["norm2"] = std::make_shared<RMSNorm>(dim, 1e-5f);
+-            blocks["ff"]    = std::make_shared<DecoderFeedForward>();
++            blocks["ff"]    = std::make_shared<DecoderFeedForward>(dim);
+         }
+ 
+         void init_params(ggml_context* ctx,
+@@ -345,7 +409,8 @@ namespace MiniMaxH3VAE {
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+-                             ggml_tensor* pe) {
++                             ggml_tensor* pe,
++                             const FusedRope& fused) {
+             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
+             auto attn  = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
+             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+@@ -353,7 +418,7 @@ namespace MiniMaxH3VAE {
+             x          = ggml_add(ctx->ggml_ctx,
+                                   x,
+                                   ggml_mul(ctx->ggml_ctx,
+-                                           attn->forward(ctx, norm1->forward(ctx, x), pe),
++                                           attn->forward(ctx, norm1->forward(ctx, x), pe, fused),
+                                            params["scale1"]));
+             return ggml_add(ctx->ggml_ctx,
+                             x,
+@@ -364,17 +429,18 @@ namespace MiniMaxH3VAE {
+     };
+ 
+     struct Decoder : public GGMLBlock {
+-        static constexpr int dim                 = 2048;
+-        static constexpr int num_layers          = 36;
++        int dim;
++        int num_layers;
++        int patch_size_t;
+         static constexpr int num_register_tokens = 4;
+         static constexpr int patch_size          = 16;
+-        static constexpr int patch_size_t        = 4;
+ 
+-        Decoder() {
++        explicit Decoder(const MiniMaxH3VAEConfig& config)
++            : dim(config.hidden_size), num_layers(config.num_layers), patch_size_t(config.patch_size_t) {
+             blocks["x_embedder"] = std::make_shared<Linear>(24, dim, true);
+             for (int i = 0; i < num_layers; ++i) {
+                 blocks["transformer_blocks." + std::to_string(i)] =
+-                    std::make_shared<DecoderBlock>();
++                    std::make_shared<DecoderBlock>(dim);
+             }
+             blocks["norm_out"] = std::make_shared<LayerNorm>(dim, 1e-5f, true, true);
+             blocks["proj_out"] = std::make_shared<Linear>(dim,
+@@ -397,7 +463,8 @@ namespace MiniMaxH3VAE {
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* z,
+-                             ggml_tensor* pe) {
++                             ggml_tensor* pe,
++                             const FusedRope& fused) {
+             int64_t width      = z->ne[0];
+             int64_t height     = z->ne[1];
+             int64_t num_frames = z->ne[2];
+@@ -423,7 +490,7 @@ namespace MiniMaxH3VAE {
+             for (int i = 0; i < num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<DecoderBlock>(
+                     blocks["transformer_blocks." + std::to_string(i)]);
+-                h = block->forward(ctx, h, pe);
++                h = block->forward(ctx, h, pe, fused);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3_vae.decoder.blocks." + std::to_string(i),
+                                                    "hidden_states");
+@@ -446,7 +513,10 @@ namespace MiniMaxH3VAE {
+     };
+ 
+     struct MiniMaxH3VideoVAE : public GGMLBlock {
+-        MiniMaxH3VideoVAE() {
++        bool vit_decoder_2d;
++
++        explicit MiniMaxH3VideoVAE(const MiniMaxH3VAEConfig& config)
++            : vit_decoder_2d(config.vit_decoder_2d) {
+             blocks["encoder"]         = std::make_shared<Encoder>();
+             blocks["quant_conv"]      = std::make_shared<Conv3d>(48,
+                                                             48,
+@@ -454,7 +524,10 @@ namespace MiniMaxH3VAE {
+             blocks["post_quant_conv"] = std::make_shared<Conv3d>(24,
+                                                                  24,
+                                                                  std::tuple{1, 1, 1});
+-            blocks["decoder"]         = std::make_shared<Decoder>();
++            if (vit_decoder_2d) {
++                blocks["post_quant_conv"] = std::make_shared<Conv2d>(24, 24, std::pair{1, 1});
++            }
++            blocks["decoder"]         = std::make_shared<Decoder>(config);
+         }
+ 
+         ggml_tensor* encode(GGMLRunnerContext* ctx,
+@@ -473,11 +546,20 @@ namespace MiniMaxH3VAE {
+         ggml_tensor* decode(GGMLRunnerContext* ctx,
+                             ggml_tensor* latent,
+                             ggml_tensor* pe,
++                            const FusedRope& fused,
+                             ggml_tensor* pixel_mean,
+                             ggml_tensor* pixel_std) {
+-            auto post_quant = std::dynamic_pointer_cast<Conv3d>(blocks["post_quant_conv"]);
++            auto post_quant = std::dynamic_pointer_cast<UnaryBlock>(blocks["post_quant_conv"]);
+             auto decoder    = std::dynamic_pointer_cast<Decoder>(blocks["decoder"]);
+-            auto pixels     = decoder->forward(ctx, post_quant->forward(ctx, latent), pe);
++            if (vit_decoder_2d) {
++                GGML_ASSERT(latent->ne[2] == 1);
++                latent = ggml_reshape_4d(ctx->ggml_ctx, latent, latent->ne[0], latent->ne[1], 24, latent->ne[3] / 24);
++            }
++            latent = post_quant->forward(ctx, latent);
++            if (vit_decoder_2d) {
++                latent = ggml_reshape_4d(ctx->ggml_ctx, latent, latent->ne[0], latent->ne[1], 1, latent->ne[2] * latent->ne[3]);
++            }
++            auto pixels     = decoder->forward(ctx, latent, pe, fused);
+             pixels          = ggml_add(ctx->ggml_ctx,
+                                        ggml_mul(ctx->ggml_ctx, pixels, pixel_std),
+                                        pixel_mean);
+@@ -486,18 +568,23 @@ namespace MiniMaxH3VAE {
+     };
+ 
+     struct MiniMaxH3VideoVAERunner : public VAE {
++        MiniMaxH3VAEConfig config;
+         MiniMaxH3VideoVAE model;
+         sd::Tensor<float> pixel_mean;
+         sd::Tensor<float> pixel_std;
+         sd::Tensor<float> latents_mean;
+         sd::Tensor<float> latents_std;
+         sd::Tensor<float> rope_cache;
++        sd::Tensor<float> theta_cache;
++        sd::Tensor<float> ones_cache;
+ 
+         MiniMaxH3VideoVAERunner(ggml_backend_t backend,
+                                 const String2TensorStorage& tensor_storage_map,
+                                 const std::string& prefix                           = "first_stage_model",
+                                 std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+             : VAE(VERSION_MINIMAX_H3, backend, prefix, weight_manager),
++              config(MiniMaxH3VAEConfig::detect_from_weights(tensor_storage_map, prefix)),
++              model(config),
+               pixel_mean({1, 1, 1, 3}, {0.485f, 0.456f, 0.406f}),
+               pixel_std({1, 1, 1, 3}, {0.229f, 0.224f, 0.225f}),
+               latents_mean({1, 1, 1, 24},
+@@ -519,7 +606,7 @@ namespace MiniMaxH3VAE {
+         }
+ 
+         std::string get_desc() override {
+-            return "minimax_h3_video_vae";
++            return config.vit_decoder_2d ? "minimax_h3_image_vae" : "minimax_h3_video_vae";
+         }
+ 
+         int get_encoder_output_channels(int input_channels) override {
+@@ -747,20 +834,20 @@ namespace MiniMaxH3VAE {
+                     float ph = (2.f * ((h + 0.5f) / height) - 1.f) * two_pi;
+                     for (int64_t w = 0; w < width; ++w) {
+                         float pw = (2.f * ((w + 0.5f) / width) - 1.f) * two_pi;
+-                        ids.push_back({pt, ph, pw});
++                        ids.push_back(config.vit_decoder_2d ? std::vector<float>{ph, pw} : std::vector<float>{pt, ph, pw});
+                     }
+                 }
+             }
+             for (int i = 0; i < 5; ++i) {
+-                ids.push_back({0.f, 0.f, 0.f});
++                ids.push_back(std::vector<float>(config.vit_decoder_2d ? 2 : 3, 0.f));
+             }
+             auto values = Rope::embed_nd(ids,
+                                          1,
+                                          100.f,
+-                                         std::vector<int>{16, 16, 16});
++                                         config.vit_decoder_2d ? std::vector<int>{16, 16} : std::vector<int>{16, 16, 16});
+             return sd::Tensor<float>({2,
+                                       2,
+-                                      24,
++                                      config.vit_decoder_2d ? 16 : 24,
+                                       static_cast<int64_t>(ids.size())},
+                                      std::move(values));
+         }
+@@ -773,6 +860,23 @@ namespace MiniMaxH3VAE {
+                 rope_cache = build_rope(input.shape()[0],
+                                         input.shape()[1],
+                                         input.shape()[2]);
++                // The same matrices for the pairs that are rotated, the identity for the rest of the head.
++                constexpr int64_t pairs = DecoderAttention::head_dim / 2;
++                const int64_t rotated   = rope_cache.shape()[2];
++                const int64_t rows      = rope_cache.shape()[3];
++                theta_cache             = {};
++                if (rotated == pairs / 2 && sd_fast_kernel_enabled("LOCALDREAM_FAST_FUSE")) {
++                    theta_cache = sd::Tensor<float>({2, 2, pairs, rows});
++                    ones_cache  = sd::Tensor<float>({2 * pairs}, std::vector<float>(2 * pairs, 1.f));
++                    for (int64_t row = 0; row < rows; ++row) {
++                        float* out = theta_cache.data() + row * pairs * 4;
++                        std::copy_n(rope_cache.data() + row * rotated * 4, rotated * 4, out);
++                        for (int64_t i = rotated * 4; i < pairs * 4; i += 4) {
++                            out[i] = out[i + 3] = 1.f;
++                            out[i + 1] = out[i + 2] = 0.f;
++                        }
++                    }
++                }
+             }
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 auto value       = make_input(input);
+@@ -782,7 +886,11 @@ namespace MiniMaxH3VAE {
+                 ggml_tensor* out = nullptr;
+                 if (decode_graph) {
+                     auto pe = make_input(rope_cache);
+-                    out     = model.decode(&runner_ctx, value, pe, mean, std);
++                    FusedRope fused;
++                    if (!theta_cache.empty() && runner_ctx.backend != nullptr) {
++                        fused = {make_input(theta_cache), make_input(ones_cache)};
++                    }
++                    out = model.decode(&runner_ctx, value, pe, fused, mean, std);
+                 } else {
+                     out = model.encode(&runner_ctx, value, mean, std);
+                 }
+diff --git a/src/model_io/row_order.h b/src/model_io/row_order.h
+new file mode 100644
+index 0000000..005c07c
+--- /dev/null
++++ b/src/model_io/row_order.h
+@@ -0,0 +1,48 @@
++#ifndef __SD_MODEL_IO_ROW_ORDER_H__
++#define __SD_MODEL_IO_ROW_ORDER_H__
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "tensor_storage.h"
++
++// MiniMax-H3-Image turns column i of a head together with column i + 48, for the first 96 of 128 columns. The fused
++// attention kernel turns neighbouring columns. Moving the rows of the q and k projections (with their scales and norm
++// weights) gives the same result, because attention only sees dot products within a head.
++namespace sd::row_order {
++
++    constexpr size_t HEAD_DIM = 128;
++    constexpr size_t ROTATED  = 96;
++
++    // Bytes per head, or 0 if the tensor keeps its order.
++    inline size_t head_bytes(const TensorStorage& tensor) {
++        if (tensor.paired_rope_heads <= 0) {
++            return 0;
++        }
++        const int64_t rows = tensor.n_dims > 1 ? tensor.ne[1] : tensor.ne[0];
++        return static_cast<size_t>(tensor.nbytes_to_read() / rows) * HEAD_DIM;
++    }
++
++    // `data` holds the bytes [offset, offset + size) of the tensor, whole heads.
++    inline void apply(const TensorStorage& tensor, uint8_t* data, size_t offset, size_t size) {
++        const size_t head = head_bytes(tensor);
++        if (head == 0) {
++            return;
++        }
++        GGML_ASSERT(offset % head == 0 && size % head == 0);
++        const size_t row = head / HEAD_DIM;
++        const size_t end = static_cast<size_t>(tensor.paired_rope_heads) * head;
++        std::vector<uint8_t> old(ROTATED * row);
++        for (size_t done = 0; done < size && offset + done < end; done += head) {
++            uint8_t* rows = data + done;
++            memcpy(old.data(), rows, old.size());
++            for (size_t i = 0; i < ROTATED; ++i) {
++                memcpy(rows + i * row, old.data() + (i / 2 + (i % 2) * (ROTATED / 2)) * row, row);
++            }
++        }
++    }
++
++}  // namespace sd::row_order
++
++#endif  // __SD_MODEL_IO_ROW_ORDER_H__
+diff --git a/src/model_io/tensor_storage.h b/src/model_io/tensor_storage.h
+index 70edbd0..db31d22 100644
+--- a/src/model_io/tensor_storage.h
++++ b/src/model_io/tensor_storage.h
+@@ -34,6 +34,9 @@ struct TensorStorage {
+     uint64_t file_revision = 0;
+     int index_in_zip       = -1;  // >= means stored in a zip file
+     uint64_t offset        = 0;   // offset in file
++    // > 0: one value (or row) per output column of an attention head projection, and the first `paired_rope_heads`
++    // heads are put into the order for a RoPE that turns neighbouring columns while loading, see row_order.h.
++    int paired_rope_heads  = 0;
+ 
+     TensorStorage() = default;
+ 
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 69d2e26..7334881 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -9,6 +9,7 @@
+ #include <fstream>
+ #include <functional>
+ #include <mutex>
++#include <numeric>
+ #include <regex>
+ #include <set>
+ #include <stdexcept>
+@@ -20,6 +21,7 @@
+ #include "core/range_reader.h"
+ #include "core/util.h"
+ #include "model_io/gguf_io.h"
++#include "model_io/row_order.h"
+ #include "model_io/safetensors_io.h"
+ #include "model_io/torch_legacy_io.h"
+ #include "model_io/torch_zip_io.h"
+@@ -516,7 +518,10 @@ SDVersion ModelLoader::get_sd_version() const {
+             return VERSION_LTXAV;
+         }
+         if (tensor_storage.name.find("model.diffusion_model.video_patch_proj.weight") != std::string::npos &&
+-            tensor_storage_map.find("model.diffusion_model.audio_patch_proj.weight") != tensor_storage_map.end()) {
++            tensor_storage_map.find("model.diffusion_model.condition_proj.weight") != tensor_storage_map.end()) {
++            if (tensor_storage_map.count("model.diffusion_model.audio_patch_proj.weight") == 0) {
++                return VERSION_MINIMAX_H3_IMAGE;
++            }
+             return VERSION_MINIMAX_H3;
+         }
+         if (tensor_storage.name.find("model.diffusion_model.blocks.0.cross_attn.norm_k.weight") != std::string::npos) {
+@@ -921,6 +926,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
+ 
+             if (tensor_storage.is_f64 ||
+                 tensor_storage.is_i64 ||
++                tensor_storage.paired_rope_heads > 0 ||
+                 tensor_storage.type != dst_tensor->type) {
+                 continue;
+             }
+@@ -999,15 +1005,19 @@ static size_t load_part_bytes(const TensorStorage& source, ggml_tensor* dst) {
+         source.nbytes_to_read() != ggml_nbytes(dst) || !ggml_is_contiguous(dst)) {
+         return 0;
+     }
++    const size_t head = sd::row_order::head_bytes(source);  // a part has to hold whole heads
+     if (ggml_backend_buffer_is_host(dst->buffer)) {
+-        return LOAD_PART_BYTES;
++        return head == 0 ? LOAD_PART_BYTES : std::max<size_t>(1, LOAD_PART_BYTES / head) * head;
+     }
+     if (!can_set_tensors_in_parallel(dst)) {
+         return 0;
+     }
+     const auto part_size = reinterpret_cast<hexagon_part_size_fn>(
+         hexagon_buffer_proc(dst, "ggml_backend_hexagon_set_tensor_part_size"));
+-    const size_t unit = part_size != nullptr ? part_size(dst) : 0;
++    size_t unit = part_size != nullptr ? part_size(dst) : 0;
++    if (unit > 0 && head > 0) {
++        unit = std::lcm(unit, head);
++    }
+     return unit == 0 ? 0 : std::max<size_t>(1, LOAD_PART_BYTES / unit) * unit;
+ }
+ 
+@@ -1192,9 +1202,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     if (item.size > 0) {
+                         const bool host     = ggml_backend_buffer_is_host(dst_tensor->buffer);
+                         const auto offset   = tensor_storage.offset + item.offset;
+-                        const uint8_t* part = nullptr;
++                        uint8_t* part       = nullptr;
+                         if (!host && reader->valid()) {
+-                            part = reader->read(read_buffer, offset, item.size);
++                            part = const_cast<uint8_t*>(reader->read(read_buffer, offset, item.size));
+                         } else {
+                             uint8_t* dst = static_cast<uint8_t*>(dst_tensor->data) + item.offset;
+                             if (!host) {
+@@ -1212,6 +1222,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         }
+                         t1 = ggml_time_ms();
+                         read_time_ms.fetch_add(t1 - t0);
++                        sd::row_order::apply(tensor_storage, part, item.offset, item.size);
+                         if (!host) {
+                             const auto set_part = reinterpret_cast<hexagon_set_part_fn>(
+                                 hexagon_buffer_proc(dst_tensor, "ggml_backend_hexagon_set_tensor_part"));
+@@ -1342,6 +1353,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     read_time_ms.fetch_add(t1 - t0);
+ 
+                     t0 = ggml_time_ms();
++                    sd::row_order::apply(tensor_storage, reinterpret_cast<uint8_t*>(read_buf), 0, nbytes_to_read);
+                     if (tensor_storage.is_f64) {
+                         f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
+                     } else if (tensor_storage.is_i64) {
+diff --git a/src/model_loader_files.cpp b/src/model_loader_files.cpp
+index 181b619..cad021a 100644
+--- a/src/model_loader_files.cpp
++++ b/src/model_loader_files.cpp
+@@ -43,6 +43,41 @@ void ModelLoader::invalidate_file_data() {
+     model_files_processed = false;
+ }
+ 
++// Lets the loader put q and k of an INT4 MiniMax-H3-Image into the row order that the fused attention kernel wants. A
++// file with a tensor "rope.interleaved" has that order already.
++static void mark_paired_rope_rows(String2TensorStorage& tensors) {
++    const std::string prefix = "model.diffusion_model.";
++    if (tensors.count(prefix + "adaln_t_table") == 0 || tensors.count(prefix + "audio_patch_proj.weight") != 0 ||
++        tensors.count(prefix + "rope.interleaved") != 0) {
++        return;
++    }
++    const auto inv_freq = tensors.find(prefix + "rope.inv_freq");
++    if (inv_freq == tensors.end() || inv_freq->second.nelements() != 16) {
++        return;
++    }
++    std::vector<std::pair<TensorStorage*, int>> marked;  // all blocks or none
++    for (int block = 0;; ++block) {
++        const std::string attn = prefix + "blocks." + std::to_string(block) + ".attn.";
++        const auto weight      = tensors.find(attn + "qkv_proj.weight");
++        const auto scale       = tensors.find(attn + "qkv_proj.weight_scale");
++        const auto q_norm      = tensors.find(attn + "q_norm.weight");
++        const auto k_norm      = tensors.find(attn + "k_norm.weight");
++        if (weight == tensors.end()) {
++            break;
++        }
++        const int64_t rows = weight->second.ne[1];
++        if (weight->second.w4_convrot_kind == 0 || rows % (3 * 128) != 0 || scale == tensors.end() || scale->second.nelements() != rows ||
++            q_norm == tensors.end() || q_norm->second.nelements() != 128 || k_norm == tensors.end() || k_norm->second.nelements() != 128) {
++            LOG_WARN("block %d of the diffusion model cannot be loaded for the fused attention", block);
++            return;
++        }
++        marked.insert(marked.end(), {{&weight->second, static_cast<int>(rows / 128 / 3 * 2)}, {&scale->second, static_cast<int>(rows / 128 / 3 * 2)}, {&q_norm->second, 1}, {&k_norm->second, 1}});
++    }
++    for (auto& [tensor, heads] : marked) {
++        tensor->paired_rope_heads = heads;
++    }
++}
++
+ void ModelLoader::rebuild_catalog() {
+     tensor_storage_map.clear();
+     metadata_.clear();
+@@ -80,6 +115,7 @@ void ModelLoader::rebuild_catalog() {
+             file_paths_[i].clear();
+         }
+     }
++    mark_paired_rope_rows(tensor_storage_map);
+     set_wtype_override(wtype_override_, tensor_type_rules_);
+ }
+ 
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 6dab6e2..9d573f5 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -358,6 +358,7 @@ public:
+     bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) override;
+     void reserve_params_memory(const std::vector<ggml_tensor*>& tensors) override;
+     bool background_loader_busy() const override;
++    void wait_for_background_loads() const override { finish_background_load(); }
+     bool load_next_model_part(const DeviceMemoryRequest& request) override;
+     void release_used_params(const std::vector<ggml_tensor*>& tensors) override;
+     bool another_run_follows() const override { return another_run_follows_; }
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+index 59fe9be..c5b87bc 100644
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1,4 +1,5 @@
+ #include <map>
++#include <set>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -1516,6 +1517,15 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
+ 
+     replace_with_prefix_map(name, prefix_map);
+ 
++    if (sd_version_is_minimax_h3(version)) {
++        // A ClipProj file holds bare names.
++        static const std::set<std::string> clipproj = {"W", "mean_in", "std_in", "mean_out", "std_out", "sink_out",
++                                                       "mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias"};
++        if (clipproj.count(name)) {
++            return "text_encoders.connector." + name;
++        }
++    }
++
+     if (version == VERSION_QWEN_IMAGE_2_1 || sd_version_is_boogu_image(version) || sd_version_is_krea2(version) || sd_version_is_mage_flow(version) || sd_version_is_minimax_h3(version)) {
+         const std::string hf_vision_prefix = "text_encoders.llm.model.visual.";
+         if (starts_with(name, hf_vision_prefix)) {
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 2f6f03a..433047e 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -36,6 +36,8 @@
+ #include "model/adapter/lora.hpp"
+ #include "model/diffusion/animatediff.hpp"
+ #include "model/diffusion/control.hpp"
++#include "model/diffusion/minimax_h3.hpp"
++#include "model/diffusion/minimax_h3_refiner.h"
+ #include "model/diffusion/model.hpp"
+ #include "model/vae/audio_vae.hpp"
+ #include "model/vae/ltx_vae.hpp"
+@@ -85,6 +87,7 @@ const char* model_version_to_str[] = {
+     "Flux.2 klein",
+     "LTXAV",
+     "MiniMax-H3",
++    "MiniMax-H3-Image",
+     "HiDream O1",
+     "Z-Image",
+     "Boogu Image",
+@@ -708,6 +711,10 @@ bool StableDiffusionGGML::init_model_loader(ModelLoader& model_loader, ModelConf
+         if (!model_loader.init_from_file(sd_ctx_params->diffusion_model_path, "model.diffusion_model.")) {
+             LOG_WARN("loading diffusion model from '%s' failed", sd_ctx_params->diffusion_model_path);
+         }
++        const std::string refiner = MiniMaxH3::int4_token_refiner(sd_ctx_params->diffusion_model_path, model_loader.get_tensor_storage_map(), sd_get_num_physical_cores());
++        if (!refiner.empty() && !model_loader.init_from_file(refiner, "model.diffusion_model.")) {
++            LOG_WARN("loading the token refiner from '%s' failed", refiner.c_str());
++        }
+     }
+ 
+     if (strlen(SAFE_STR(sd_ctx_params->high_noise_diffusion_model_path)) > 0) {
+@@ -1342,6 +1349,9 @@ bool StableDiffusionGGML::build_denoiser() {
+             if (sd_version_is_ltxav(version)) {
+                 LOG_INFO("running in LTXAV FLOW mode");
+                 denoiser = std::make_shared<FluxFlowDenoiser>();
++            } else if (version == VERSION_MINIMAX_H3_IMAGE) {
++                LOG_INFO("running in MiniMax H3 Image FLOW mode");
++                denoiser = std::make_shared<MiniMaxH3ImageDenoiser>(MiniMaxH3::pdd_sigmas);
+             } else if (sd_version_is_minimax_h3(version)) {
+                 LOG_INFO("running in MiniMax H3 AV FLOW mode");
+                 denoiser = std::make_shared<H3AVFlowDenoiser>(default_flow_shift, 3.f, get_latent_channel());
+@@ -2363,9 +2373,10 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                     condition.c_position_ids.empty() ? nullptr : &condition.c_position_ids,
+                     condition.c_ref_audios.empty() ? nullptr : &condition.c_ref_audios,
+                     condition.c_reference_blocks.empty() ? nullptr : &condition.c_reference_blocks,
+-                    audio_length,
++                    version == VERSION_MINIMAX_H3_IMAGE ? 0 : audio_length,
+                     std::isfinite(active_flow_shift) ? active_flow_shift : 12.f,
+-                    3.f};
++                    3.f,
++                    static_cast<size_t>(std::abs(step)) < sigmas.size() ? sigmas[static_cast<size_t>(std::abs(step))] : 0.f};
+             } else if (sd_version_is_ltxav(version)) {
+                 diffusion_params.extra = LTXAVDiffusionExtra{
+                     nullptr,
+@@ -2731,6 +2742,9 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
+            sd::backend_fit::prepare_vae_decode_retry_tiling(vae_tiling_params, prefer_temporal_tiling)) {
+         decoded = first_stage_model->decode(n_threads, latents, vae_tiling_params, decode_video, circular_x, circular_y);
+     }
++    if (version == VERSION_MINIMAX_H3_IMAGE && !decoded.empty() && decoded.dim() == 5) {
++        decoded = decoded.squeeze(2);
++    }
+     return decoded;
+ }
+ 
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index 7398ee4..66059a8 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -230,6 +230,10 @@ namespace sd::pipeline {
+             }
+         }
+ 
++        if (sd->version == VERSION_MINIMAX_H3_IMAGE && init_latent.dim() == 4) {
++            init_latent = init_latent.unsqueeze(2);
++        }
++
+         if (sd->animatediff_num_frames > 1 &&
+             init_latent.dim() >= 4 && init_latent.shape()[3] == 1) {
+             int n_frames = sd->animatediff_num_frames;
+@@ -808,7 +812,7 @@ namespace sd::pipeline {
+         // takes to load the weights, and with nothing in the output pointing at the missing --mode.
+         // (The AnimateDiff path below routes vid_gen back through here, but that is SD1.5 plus a
+         // motion module, never H3.)
+-        if (sd_version_is_minimax_h3(sd->version)) {
++        if (sd->version == VERSION_MINIMAX_H3) {
+             LOG_ERROR("MiniMax-H3 is a video model and cannot be run in img_gen mode; use --mode vid_gen");
+             return false;
+         }
+diff --git a/src/pipeline/request.cpp b/src/pipeline/request.cpp
+index 49190fa..d368053 100644
+--- a/src/pipeline/request.cpp
++++ b/src/pipeline/request.cpp
+@@ -382,6 +382,11 @@ namespace sd::pipeline {
+                 high_noise_sample_steps = total_steps - sample_steps;
+                 LOG_WARN("total_steps != custom_sigmas_count - 1, set high_noise_sample_steps to %d", high_noise_sample_steps);
+             }
++        } else if (sd->version == VERSION_MINIMAX_H3_IMAGE && total_steps == 6) {
++            // The steps that the model has been distilled to; its output layer has a part for each.
++            sigmas = {1.f, 0.9675236940383911f, 0.8875485062599182f, 0.75f, 0.5327739119529724f, 0.23200887441635132f, 0.f};
++        } else if (sd->version == VERSION_MINIMAX_H3_IMAGE && total_steps == 2) {
++            sigmas = {1.f, 0.923f, 0.f};
+         } else {
+             scheduler_t scheduler = resolve_scheduler(sd,
+                                                       sample_params->scheduler,
+diff --git a/src/runtime/denoiser.hpp b/src/runtime/denoiser.hpp
+index 723061f..3bed202 100644
+--- a/src/runtime/denoiser.hpp
++++ b/src/runtime/denoiser.hpp
+@@ -1,6 +1,7 @@
+ #ifndef __SD_RUNTIME_DENOISER_HPP__
+ #define __SD_RUNTIME_DENOISER_HPP__
+ 
++#include <array>
+ #include <algorithm>
+ #include <cctype>
+ #include <cmath>
+@@ -1332,6 +1333,23 @@ private:
+     }
+ };
+ 
++// MiniMax-H3-Image: the six noise levels its output heads were distilled for.
++struct MiniMaxH3ImageDenoiser : public DiscreteFlowDenoiser {
++    std::array<float, 7> pdd_sigmas;
++
++    explicit MiniMaxH3ImageDenoiser(const std::array<float, 7>& pdd_sigmas)
++        : DiscreteFlowDenoiser(1.f), pdd_sigmas(pdd_sigmas) {}
++
++    float sigma_min() override { return 0.f; }
++    float sigma_max() override { return 1.f; }
++
++    float t_to_sigma(float t) override {
++        const float position = (1.f - std::clamp(t / (TIMESTEPS - 1.f), 0.f, 1.f)) * 6.f;
++        const size_t index   = std::min<size_t>(static_cast<size_t>(position), 5);
++        return pdd_sigmas[index] + (position - index) * (pdd_sigmas[index + 1] - pdd_sigmas[index]);
++    }
++};
++
+ struct FluxFlowDenoiser : public DiscreteFlowDenoiser {
+     FluxFlowDenoiser() = default;
+ 

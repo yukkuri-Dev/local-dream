@@ -305,6 +305,7 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   sd_params.llm_path = params->llm_path;
   sd_params.llm_vision_path = params->llm_vision_path;
   sd_params.vae_path = params->vae_path;
+  sd_params.embeddings_connectors_path = params->connectors_path;
   sd_params.n_threads = params->n_threads > 0 ? params->n_threads : 4;
   sd_params.flash_attn = params->flash_attn;
   sd_params.diffusion_flash_attn = params->flash_attn;

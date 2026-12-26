@@ -51,6 +51,8 @@
 //   zimage/klein: tokenizer.json dit.safetensors (or dit.gguf) llm.gguf vae.safetensors
 //   qwen21:  tokenizer.json dit.safetensors llm.gguf llm_vision.gguf vae.safetensors
 //   krea2turbo: tokenizer.json dit.gguf llm.gguf llm_vision.gguf vae.safetensors
+//   minimaxh3: tokenizer.json dit-convrot.safetensors llm.gguf connectors.safetensors
+//            vae.safetensors
 //   animadit: tokenizer.json dit.safetensors (or dit.gguf) llm.gguf vae.safetensors
 //            (Anima on the DiT engine; llm.gguf is Qwen3 0.6B Base, the VAE is
 //            the Qwen Image / Wan 2.1 VAE. sd.cpp builds the T5 ids for the LLM
@@ -69,6 +71,7 @@ struct ServerOptions {
     kQwenImage21,
     kKrea2Turbo,
     kAnimaDit,
+    kMiniMaxH3Image,
   };
 
   int port = 8081;
@@ -109,7 +112,7 @@ struct ServerOptions {
   bool isDit() const {
     return type == ModelType::kZImage || type == ModelType::kFlux2Klein ||
            type == ModelType::kQwenImage21 || type == ModelType::kKrea2Turbo ||
-           type == ModelType::kAnimaDit;
+           type == ModelType::kAnimaDit || type == ModelType::kMiniMaxH3Image;
   }
 };
 
@@ -117,7 +120,7 @@ static void showHelp() {
   std::cout
       << "Usage:\n"
          "  stable_diffusion_core --type "
-         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit> "
+         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit|minimaxh3> "
          "--model_dir <dir> [--lib_dir <dir>] [options]\n"
          "  stable_diffusion_core --upscaler_mode [--lib_dir <dir>] "
          "[options]\n"
@@ -126,7 +129,7 @@ static void showHelp() {
          "Modes:\n"
          "  --type <type>          Model format: sd15cpu (MNN), sd15npu "
          "(QNN), sdxl (QNN), sdxlmnn (MNN), anima (QNN), "
-         "zimage/klein/qwen21/krea2turbo/animadit "
+         "zimage/klein/qwen21/krea2turbo/animadit/minimaxh3 "
          "(DiT engine)\n"
          "  --upscaler_mode        Upscale-only server, no diffusion model\n"
          "  --convert <dir>        Convert model.safetensors in <dir> to MNN "
@@ -310,6 +313,8 @@ static ServerOptions processCommandLine(int argc, char **argv) {
     opts.type = ServerOptions::ModelType::kKrea2Turbo;
   else if (typeStr == "animadit")
     opts.type = ServerOptions::ModelType::kAnimaDit;
+  else if (typeStr == "minimaxh3")
+    opts.type = ServerOptions::ModelType::kMiniMaxH3Image;
   else
     showHelpAndExit(typeStr.empty() ? "Missing --type"
                                     : "Invalid --type: " + typeStr);
@@ -387,6 +392,12 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
     }
     if (!llm_vision_path.empty() && !std::filesystem::exists(llm_vision_path))
       showHelpAndExit("File not found: " + llm_vision_path);
+    const std::string connectors_path =
+        opts.type == ServerOptions::ModelType::kMiniMaxH3Image
+            ? (dir / "connectors.safetensors").string()
+            : "";
+    if (!connectors_path.empty() && !std::filesystem::exists(connectors_path))
+      showHelpAndExit("File not found: " + connectors_path);
     if (opts.lib_dir.empty()) showHelpAndExit("Missing --lib_dir for DiT");
     const std::string engine_path =
         (std::filesystem::path(opts.lib_dir) / "libdit_engine.so").string();
@@ -406,6 +417,9 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
       case ServerOptions::ModelType::kAnimaDit:
         kind = DIT_MODEL_ANIMA;
         break;
+      case ServerOptions::ModelType::kMiniMaxH3Image:
+        kind = DIT_MODEL_MINIMAX_H3_IMAGE;
+        break;
       default:
         break;
     }
@@ -420,7 +434,7 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
     }
     return std::make_unique<PipelineDit>(
         text_encoder, opts.model_dir, engine_path, dit_path, llm_path,
-        llm_vision_path, vae_path, kind, dit_backend,
+        llm_vision_path, vae_path, connectors_path, kind, dit_backend,
         // ConvRot keeps the DiT resident between generations to skip its
         // reload. --lowram trades that for all=disk: on devices whose HTP
         // window cannot hold the DiT next to the TE or VAE (8 Gen 3 at

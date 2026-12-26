@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define DIT_ENGINE_ABI_VERSION 5
+#define DIT_ENGINE_ABI_VERSION 6
 
 // Name of the single symbol the core resolves after dlopen.
 #define DIT_ENGINE_ENTRY_SYMBOL "dit_engine_get_api"
@@ -36,6 +36,7 @@ typedef enum {
   // Anima (Cosmos-Predict2 2B DiT + Qwen3 0.6B + LLM adapter). Not the QNN
   // "anima" type: this one runs the safetensors/ConvRot weights in the engine.
   DIT_MODEL_ANIMA = 5,
+  DIT_MODEL_MINIMAX_H3_IMAGE = 6,
 } dit_model_kind;
 
 typedef struct {
@@ -46,6 +47,9 @@ typedef struct {
   const char *llm_path;
   const char *llm_vision_path;
   const char *vae_path;
+  // Layers between the text encoder and the DiT, for models that have them in
+  // a file of their own (MiniMax H3 Image). NULL otherwise.
+  const char *connectors_path;
   // ggml device spec, e.g. "HTP0" for the Hexagon NPU or "CPU".
   const char *backend;
   // Where to keep model parameters, e.g. "te=disk" to stream the text encoder
