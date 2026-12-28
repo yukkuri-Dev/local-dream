@@ -1,0 +1,611 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name">Local Dream</string>
+
+    <!-- Models -->
+    <string name="anythingv5_description">Генерация изображений в стиле аниме</string>
+    <string name="cyberrealistic_description">Генерация реалистичных изображений</string>
+    <string name="illustriousv16_description">WAI Illustrious SDXL v16</string>
+    <string name="dmd2_description">Объединена с DMD2 LoRA</string>
+    <string name="capture_logs">Записывать логи</string>
+    <string name="capture_logs_hint">Собирать логи приложения во время работы модели и показывать их после выхода</string>
+    <string name="listen_on_all_addresses">Доступ из локальной сети</string>
+    <string name="listen_on_all_addresses_hint">Разрешить другим устройствам в той же сети обращаться к бэкенду (порт 8081). Выключено — только это устройство.</string>
+    <string name="tag_autocomplete">Автодополнение тегов</string>
+    <string name="tag_autocomplete_hint">Предлагать и исправлять теги при вводе промпта</string>
+    <string name="tag_alias_label">Псевдоним</string>
+    <string name="tag_correction_label">Исправление</string>
+    <string name="tag_embedding_label">Эмбеддинг</string>
+    <string name="tag_main_dictionary">Словарь тегов</string>
+    <string name="tag_main_dictionary_hint">Не импортирован. Подсказки отключены, пока вы не импортируете CSV (например, danbooru.csv).</string>
+    <string name="tag_translation_dictionary">Словарь переводов (необязательно)</string>
+    <string name="tag_translation_dictionary_hint">Не импортирован. Импортируйте CSV из 2 или 3 столбцов, чтобы искать на своём языке.</string>
+    <plurals name="tag_imported_status">
+        <item quantity="one">%1$s · %2$d запись</item>
+        <item quantity="few">%1$s · %2$d записи</item>
+        <item quantity="many">%1$s · %2$d записей</item>
+        <item quantity="other">%1$s · %2$d записи</item>
+    </plurals>
+    <string name="tag_import">Импорт CSV</string>
+    <string name="tag_reimport">Заменить</string>
+    <string name="tag_clear">Очистить</string>
+    <plurals name="tag_import_success">
+        <item quantity="one">Импортирована %1$d запись</item>
+        <item quantity="few">Импортировано %1$d записи</item>
+        <item quantity="many">Импортировано %1$d записей</item>
+        <item quantity="other">Импортировано %1$d записи</item>
+    </plurals>
+    <string name="tag_import_failed">Не удалось импортировать</string>
+    <string name="sdxl_lowram">Режим экономии ОЗУ для SDXL</string>
+    <string name="sdxl_lowram_hint">Только для SDXL: загружать каждую модель по мере надобности и выгружать после использования. Обязательно на устройствах, где меньше 16 ГБ ОЗУ. Отключает предпросмотр во время генерации.</string>
+    <string name="anima_lowram">Режим экономии ОЗУ для Anima</string>
+    <string name="anima_lowram_hint">Только для Anima: загружать каждую модель по мере надобности и выгружать после использования. Обязательно на устройствах, где меньше 16 ГБ ОЗУ. Отключает предпросмотр во время генерации.</string>
+    <string name="anima_seq_dit">Последовательная загрузка DiT для Anima</string>
+    <string name="anima_seq_dit_hint">Только вместе с режимом экономии ОЗУ для Anima: никогда не держать в памяти обе половины DiT одновременно. Включите, если у вас 12 ГБ ОЗУ, а Anima не запускается даже в режиме экономии. Каждый шаг выполняется медленнее.</string>
+    <string name="dit_lowram">Режим экономии памяти для DiT</string>
+    <string name="dit_lowram_hint">Для моделей DiT на 8 Gen 2 / 8 Gen 3: загружать каждую модель по мере надобности и выгружать после использования, а не держать DiT в памяти. Включите, если генерация завершается сбоем на больших размерах или при втором запуске. DiT загружается заново при каждой генерации, поэтому она занимает на несколько секунд больше.</string>
+    <string name="fast_kernels">FastKernel</string>
+    <string name="fast_kernels_hint">Anima на движке DiT: использовать объединённые и переписанные ядра HTP. Работает быстрее; изображение может едва заметно отличаться от полученного с выключенной настройкой. Выключите, если изображение испорчено или генерация не удаётся. Применяется при следующем запуске бэкенда.</string>
+    <string name="captured_logs_title">Записанные логи</string>
+    <string name="log_saved">Сохранено в %1$s</string>
+    <string name="log_save_failed">Не удалось сохранить лог</string>
+    <string name="no_logs_captured">Логи не записаны</string>
+    <string name="chilloutmix_description">Серия ChilloutMix</string>
+    <string name="qteamix_description">Аниме в стиле чиби</string>
+    <string name="cuteyukimix_description">Аниме в милом стиле</string>
+    <string name="absolutereality_description">Генерация реалистичных изображений</string>
+    <!-- Models -->
+    <string name="backend_notify">Служба бэкенда модели запущена</string>
+    <string name="backend_notify_title">Бэкенд модели SD</string>
+    <string name="generating_notify">Генерация изображения…</string>
+
+    <!-- Common -->
+    <string name="settings">Настройки</string>
+    <string name="appearance">Оформление</string>
+    <string name="theme_preset">Цветовая тема</string>
+    <string name="theme_preset_hint">Используется, когда динамические цвета выключены</string>
+    <string name="dynamic_color">Динамические цвета</string>
+    <string name="dynamic_color_hint">Подбирать цвета под обои (Android 12+)</string>
+    <string name="dark_mode">Тёмная тема</string>
+    <string name="dark_mode_system">Как в системе</string>
+    <string name="dark_mode_light">Светлая</string>
+    <string name="dark_mode_dark">Тёмная</string>
+    <string name="theme_tangerine">Мандарин</string>
+    <string name="theme_forest">Лес</string>
+    <string name="theme_ocean">Океан</string>
+    <string name="theme_amber">Янтарь</string>
+    <string name="confirm">Подтвердить</string>
+    <string name="cancel">Отмена</string>
+    <string name="save">Сохранить</string>
+    <string name="back">Назад</string>
+    <string name="close">Закрыть</string>
+    <string name="delete">Удалить</string>
+    <string name="delete_model">Удалить модель</string>
+    <string name="delete_confirm">Удалить выбранные модели (%s)? Это действие нельзя отменить.</string>
+    <string name="got_it">Понятно!</string>
+    <string name="yes">Да</string>
+    <string name="about_app">Примечание</string>
+    <string name="must_read">Это приложение генерирует изображения с помощью Stable Diffusion на CPU/GPU и на некоторых NPU Qualcomm.\n\nМодели SD1.5 поддерживаются на NPU Snapdragon с архитектурой Hexagon V68 или новее.\n\nМодели SDXL поддерживаются на Snapdragon 8 Gen 3 и более новых устройствах.\n\nЕсли ваш чип не входит в этот список, доступна только работа на CPU/GPU.\n\nЭто проект с открытым исходным кодом: на https://github.com/xororz/local-dream можно посмотреть код или сообщить о проблеме.\n\nДокументация: https://ld.chino.icu</string>
+    <string name="help">Справка</string>
+    <string name="more_options">Ещё</string>
+
+    <!-- Model List Screen -->
+    <string name="available_models">Доступные модели</string>
+    <plurals name="selected_items">
+        <item quantity="one">Выбрано: %d</item>
+        <item quantity="few">Выбрано: %d</item>
+        <item quantity="many">Выбрано: %d</item>
+        <item quantity="other">Выбрано: %d</item>
+    </plurals>
+    <string name="download">Скачать</string>
+    <string name="download_from">Откуда скачивать</string>
+    <string name="download_settings_hint">Скачивать с Hugging Face или с другого зеркала</string>
+    <string name="source_huggingface">Hugging Face</string>
+    <string name="source_hf_mirror">hf-mirror</string>
+    <string name="source_custom">Свой адрес</string>
+    <string name="downloaded">Скачано</string>
+    <string name="delete_success">Удалено</string>
+    <string name="delete_failed">Ошибка при удалении</string>
+    <string name="cannot_download">Скачивание невозможно</string>
+    <string name="cannot_download_hint">Уже скачивается другая модель, подождите.</string>
+    <string name="download_model">Скачать модель</string>
+    <string name="download_model_hint">Скачать %s? Не закрывайте приложение во время скачивания.\n\nСейчас модели для NPU можно скачать на любом чипе Qualcomm, но на старых чипах они могут не запуститься.</string>
+    <string name="download_done">Скачивание завершено</string>
+    <string name="unsupport_npu">Ваше устройство не поддерживается. Попробуйте модель для CPU.</string>
+    <string name="cpu_models">Модели для CPU</string>
+    <string name="npu_models">Модели для NPU</string>
+    <string name="dit_models">Модели DiT</string>
+    <string name="no_cpu_models">Нет моделей</string>
+    <string name="no_npu_models">Нет моделей</string>
+    <string name="no_dit_models">Нет моделей</string>
+    <string name="img2img_hint">Включить img2img. Выключите, если эта функция не нужна или вызывает проблемы. При выключении недоступны также соотношения сторон SDXL и UltraFix.</string>
+    <string name="show_process">Показывать процесс генерации</string>
+    <string name="show_process_hint">Только для моделей NPU. Показывает промежуточные шаги и замедляет генерацию. Включайте, только если вам интересен сам процесс.</string>
+    <string name="preview_stride">Частота предпросмотра</string>
+    <plurals name="preview_stride_hint">
+        <item quantity="one">Обновлять предпросмотр каждый %d шаг (1–10).</item>
+        <item quantity="few">Обновлять предпросмотр каждые %d шага (1–10).</item>
+        <item quantity="many">Обновлять предпросмотр каждые %d шагов (1–10).</item>
+        <item quantity="other">Обновлять предпросмотр каждые %d шага (1–10).</item>
+    </plurals>
+    <!-- Crop Screen -->
+    <string name="crop_image">Обрезка изображения</string>
+    <string name="crop_hint">Перетаскивайте, чтобы выбрать область</string>
+
+    <!-- Inpaint Screen -->
+    <string name="set_inpaint_area">Область перерисовки</string>
+    <string name="inpaint_hint">Закрасьте области, которые нужно перерисовать</string>
+    <string name="undo">Отменить</string>
+    <string name="redo">Повторить</string>
+    <string name="brush_color">Цвет кисти</string>
+
+    <!-- Run Screen -->
+    <string name="prompt_settings">Промпты</string>
+    <string name="advanced_settings">Дополнительно</string>
+    <string name="advanced_settings_title">Дополнительные настройки</string>
+    <string name="image_prompt">Промпт для изображения</string>
+    <string name="negative_prompt">Негативный промпт</string>
+    <string name="generate_image">Создать</string>
+    <string name="generating">Генерация изображения</string>
+    <string name="no_results">Результатов пока нет</string>
+    <string name="no_results_hint">Сначала создайте изображение~</string>
+    <string name="go_to_generate">Создать</string>
+    <string name="prompt_tab">Промпт</string>
+    <string name="result_tab">Результат</string>
+    <string name="history_tab">История</string>
+    <string name="no_history">История генераций пуста</string>
+    <string name="no_history_hint">История сохраняется после генерации</string>
+    <plurals name="selected_items_count">
+        <item quantity="one">Выбран %d элемент</item>
+        <item quantity="few">Выбрано %d элемента</item>
+        <item quantity="many">Выбрано %d элементов</item>
+        <item quantity="other">Выбрано %d элемента</item>
+    </plurals>
+    <string name="generation_params_title">Параметры генерации</string>
+    <string name="delete_image">Удалить изображение</string>
+    <string name="delete_image_confirm">Удалить это изображение? Это действие нельзя отменить.</string>
+    <string name="deleted">Удалено</string>
+    <string name="delete_failed_message">Не удалось удалить</string>
+    <string name="batch_delete">Удалить выбранные</string>
+    <plurals name="batch_delete_confirm">
+        <item quantity="one">Удалить %d выбранное изображение? Это действие нельзя отменить.</item>
+        <item quantity="few">Удалить %d выбранных изображения? Это действие нельзя отменить.</item>
+        <item quantity="many">Удалить %d выбранных изображений? Это действие нельзя отменить.</item>
+        <item quantity="other">Удалить %d выбранного изображения? Это действие нельзя отменить.</item>
+    </plurals>
+    <string name="batch_save">Сохранить выбранные</string>
+    <plurals name="batch_save_confirm">
+        <item quantity="one">Сохранить %d выбранное изображение в галерею?</item>
+        <item quantity="few">Сохранить %d выбранных изображения в галерею?</item>
+        <item quantity="many">Сохранить %d выбранных изображений в галерею?</item>
+        <item quantity="other">Сохранить %d выбранного изображения в галерею?</item>
+    </plurals>
+    <string name="batch_saving_progress">Сохранение: %1$d / %2$d</string>
+    <plurals name="saved_count">
+        <item quantity="one">Сохранено %d изображение</item>
+        <item quantity="few">Сохранено %d изображения</item>
+        <item quantity="many">Сохранено %d изображений</item>
+        <item quantity="other">Сохранено %d изображения</item>
+    </plurals>
+    <string name="saved_count_with_failed" tools:ignore="PluralsCandidate">Сохранено изображений: %1$d, не удалось: %2$d</string>
+    <plurals name="deleted_count">
+        <item quantity="one">Удалён %d элемент</item>
+        <item quantity="few">Удалено %d элемента</item>
+        <item quantity="many">Удалено %d элементов</item>
+        <item quantity="other">Удалено %d элемента</item>
+    </plurals>
+    <string name="deleted_count_with_failed" tools:ignore="PluralsCandidate">Удалено элементов: %1$d, не удалось: %2$d</string>
+    <string name="confirm_exit">Подтверждение выхода</string>
+    <string name="confirm_exit_hint">Идёт генерация. Всё равно выйти?</string>
+    <string name="interrupt_generation">Прервать генерацию</string>
+    <string name="interrupt_generation_hint">Идёт генерация. Прервать её?</string>
+    <string name="generation_interrupted">Генерация прервана</string>
+    <string name="reset">Сбросить</string>
+    <string name="reset_hint">Сбросить все параметры? Это действие нельзя отменить.</string>
+    <string name="media_permission_hint">Для img2img нужен доступ к медиафайлам</string>
+    <string name="backend_failed">Не удалось запустить бэкенд. Возможно, ваше устройство не поддерживается.</string>
+
+    <!-- Parameter Settings -->
+    <string name="generation_params">Параметры генерации</string>
+    <string name="steps">Шаги: %d</string>
+    <string name="image_size">Размер изображения: %1$dx%2$d</string>
+    <string name="width">Ширина</string>
+    <string name="height">Высота</string>
+    <string name="random_seed">Сид (необязательно)</string>
+    <string name="use_last_seed">Использовать последний сид (%s)</string>
+    <string name="batch_count">Количество изображений: %d</string>
+    <string name="reproduce">Повторить</string>
+    <string name="reproduce_params_title">Повторить параметры</string>
+    <string name="reproduce_params_hint">Выберите поля, которые нужно перенести на страницу промпта.</string>
+    <string name="select_all">Выбрать все</string>
+    <string name="deselect_all">Снять выделение</string>
+    <string name="result_params">шаги: %1$s / CFG: %2$.1f / сид: %3$s</string>
+    <string name="result_params_2">размер: %1$sx%2$s / время: %3$s / %4$s</string>
+    <string name="params_detail">Подробности</string>
+    <string name="basic_params">Основное</string>
+    <string name="basic_model">Модель: %s</string>
+    <string name="basic_step">Шаги: %d</string>
+    <string name="basic_size">Размер: %1$dx%2$d</string>
+    <string name="basic_seed">Сид: %s</string>
+    <string name="basic_runtime">Среда выполнения: %s</string>
+    <string name="basic_mode">Режим: %s</string>
+    <string name="basic_denoise">Сила шумоподавления: %.2f</string>
+    <string name="basic_time">Время: %s</string>
+    <string name="opencl_warning">Предупреждение о работе на GPU: первый запуск на каждом разрешении будет медленным, так как создаются файлы кэша. Следующие запуски будут намного быстрее.</string>
+
+    <!-- Parameter Share -->
+    <string name="share">Поделиться</string>
+    <string name="share_params_title">Поделиться параметрами</string>
+    <string name="share_params_hint">Выберите поля для копирования. Результат попадёт в буфер обмена, и его можно будет вставить куда угодно.</string>
+    <string name="share_use_base64">Кодирование Base64</string>
+    <string name="share_use_base64_hint">Закодировать данные в Base64.</string>
+    <string name="share_copy_to_clipboard">Копировать</string>
+    <string name="share_copied">Параметры скопированы в буфер обмена</string>
+    <string name="share_field_steps">Шаги</string>
+    <string name="share_field_cfg">CFG</string>
+    <string name="share_field_seed">Сид</string>
+    <string name="share_field_denoise">Сила шумоподавления</string>
+    <string name="share_field_mode">Режим</string>
+    <string name="import_params_title">Применить полученные параметры</string>
+    <string name="import_params_hint">В буфере обмена найдены параметры. Выберите, какие поля применить.</string>
+    <string name="import_clear_clipboard">Очистить буфер обмена после закрытия</string>
+    <string name="import_clear_clipboard_hint">Удалить параметры из буфера обмена после закрытия этого окна — и при применении, и при отмене.</string>
+    <string name="import_apply">Применить</string>
+    <string name="import_applied">Параметры применены</string>
+    <string name="import_from_clipboard">Импорт из буфера обмена</string>
+    <string name="import_no_params">В буфере обмена нет параметров</string>
+
+    <!-- Error Messages -->
+    <string name="error_download_failed">Не удалось скачать: %s</string>
+    <string name="error_request_failed">Ошибка запроса: %s</string>
+    <string name="unknown_error">неизвестная ошибка</string>
+
+    <!-- Info Messages -->
+    <string name="image_saved">Изображение сохранено в галерею</string>
+    <string name="loading_model">Загрузка модели…</string>
+    <string name="packing_model">Сжатие файла модели (один раз): %1$d%%</string>
+
+    <!-- File Manager -->
+    <string name="file_manager">Файлы</string>
+    <string name="delete_file">Удалить файл</string>
+    <string name="delete_file_confirm">Удалить файл «%s»?</string>
+    <string name="file_deleted">Файл удалён</string>
+    <string name="no_model_files">Файлы моделей не найдены</string>
+    <string name="loading_files">Загрузка файлов…</string>
+    <string name="back_to_folders">Назад к папкам</string>
+    <string name="model_folder">Модель: %s</string>
+    <plurals name="file_count">
+        <item quantity="one">%d файл</item>
+        <item quantity="few">%d файла</item>
+        <item quantity="many">%d файлов</item>
+        <item quantity="other">%d файла</item>
+    </plurals>
+    <string name="clear_cache">Очистить кэш</string>
+    <string name="clear_cache_with_size">Очистить кэш (%s)</string>
+    <string name="clear_cache_confirm">Очистить папку кэша этой модели? Сохранённые эмбеддинги промптов и ядра OpenCL будут созданы заново при следующем использовании.</string>
+    <string name="cache_cleared">Кэш очищен</string>
+
+    <!-- Settings -->
+    <string name="download_source">Источник скачивания</string>
+    <string name="feature_settings">Настройки функций</string>
+
+    <!-- Custom Model -->
+    <string name="add_custom_model">Добавить свою модель</string>
+    <string name="add_custom_npu_model">Импорт модели из ZIP</string>
+    <string name="custom_model">Своя модель</string>
+    <string name="custom_model_name">Название модели</string>
+    <string name="custom_model_name_hint">Введите название модели</string>
+    <string name="custom_model_id_reserved">Это название совпадает со встроенной моделью. Выберите другое.</string>
+    <string name="pin_to_top">Закрепить сверху</string>
+    <string name="unpin_from_top">Открепить</string>
+    <string name="rename">Переименовать</string>
+    <string name="rename_model">Переименовать модель</string>
+    <string name="rename_model_label">Новое название</string>
+    <string name="rename_name_exists">Модель с таким названием уже есть.</string>
+    <string name="rename_success">Переименовано</string>
+    <string name="rename_failed">Не удалось переименовать</string>
+    <string name="select_model_file">Выбрать файл модели</string>
+    <string name="select_zip_file">Выбрать файл ZIP</string>
+    <string name="zip_file_selected">Файл ZIP выбран</string>
+    <string name="file_selected">Файл выбран</string>
+    <string name="add_model">Добавить модель</string>
+    <string name="custom_model_hint">Поддерживаются только модели safetensors архитектуры SD1.5</string>
+    <string name="custom_npu_model_hint">Импорт ZIP с моделью QNN или SDXL MNN. Для QNN нужно поддерживаемое устройство Qualcomm. MNN работает на CPU/GPU. Модели можно найти на https://huggingface.co/xororz/sd-qnn и https://huggingface.co/xororz/sdxl-qnn, а также в других местах на Hugging Face.</string>
+    <string name="converting">Преобразование…</string>
+    <string name="model_conversion_success">Модель успешно преобразована!</string>
+    <string name="model_conversion_failed">Не удалось преобразовать: %s</string>
+    <string name="npu_model_added_success">Модель успешно добавлена!</string>
+    <string name="npu_model_add_failed">Не удалось импортировать модель: %s</string>
+    <string name="preparing_model">Подготовка модели…</string>
+    <string name="preparing_npu_model">Подготовка модели…</string>
+    <string name="extracting_zip_file">Распаковка ZIP…</string>
+    <string name="copying_model_file">Копирование файла модели…</string>
+    <string name="copying_base_files">Копирование базовых файлов…</string>
+    <string name="converting_model">Преобразование модели…</string>
+    <string name="clip_skip_hint">Число пропускаемых слоёв CLIP (1 или 2)</string>
+    <string name="lora_files_optional">Файлы LoRA (необязательно)</string>
+    <string name="add_lora_file">Добавить файл LoRA</string>
+    <string name="selected_lora_files">Выбранные файлы LoRA:</string>
+    <string name="copying_lora_files">Копирование файлов LoRA…</string>
+    <string name="lora_weight">Вес:</string>
+
+    <!-- Embedding Manager -->
+    <string name="embedding_manager">Эмбеддинги</string>
+    <string name="no_embeddings">Файлы эмбеддингов не найдены</string>
+    <string name="import_embedding">Импортировать эмбеддинг</string>
+    <string name="delete_embedding">Удалить эмбеддинг</string>
+    <string name="delete_embedding_confirm">Удалить эмбеддинг «%s»?</string>
+    <string name="embedding_deleted">Эмбеддинг удалён</string>
+    <string name="embedding_imported">Эмбеддинг импортирован</string>
+    <string name="embedding_import_failed">Не удалось импортировать эмбеддинг: %s</string>
+    <string name="only_safetensors_supported">Поддерживаются только файлы .safetensors</string>
+
+    <!-- Upscaler -->
+    <string name="select_upscaler_model">Выбрать модель увеличения</string>
+    <string name="upscale_scale_label">Масштаб</string>
+    <string name="upscale_factor">%d×</string>
+    <string name="upscale_scale_hint">Модель всегда увеличивает в 4×; 2× и 3× — это тот же результат, уменьшенный для других задач.</string>
+    <string name="upscaling_image">Увеличение изображения…</string>
+    <string name="upscale_failed">Не удалось увеличить: %s</string>
+
+    <!-- UltraFix -->
+    <string name="ultrafix">UltraFix</string>
+    <string name="ultrafix_confirm_hint">UltraFix улучшает изображение с помощью img2img по частям. Рекомендуемое отношение шагов шумоподавления к общему числу шагов — не больше 0,5. Лучше всего подходит для аниме-моделей, поэтому используйте его только с ними и только для самых удачных изображений. Обработка занимает много времени; не запускайте её, когда устройство нагрето.</string>
+    <string name="ultrafix_seed_random">Случайный</string>
+    <string name="ultrafix_denoise_steps_label">Шаги шумоподавления: %d</string>
+    <string name="ultrafix_source_info">Изображение: %1$dx%2$d  ·  Фрагмент: %3$d px</string>
+    <string name="ultrafix_restore_defaults">Вернуть значения по умолчанию</string>
+    <string name="ultrafix_other_params_hint">Промпт, CFG, планировщик и сид берутся со страницы промпта — измените их там.</string>
+    <string name="ultrafix_preparing">Подготовка UltraFix…</string>
+    <string name="ultrafix_failed">Ошибка UltraFix: %s</string>
+    <string name="ultrafix_quality_denoise_desc">Шумоподавление со следующим промптом: %s. Выключите, чтобы использовать промпт со страницы промпта.</string>
+    <string name="download_model_first">Сначала скачайте модель</string>
+    <string name="upscaler_anime">Аниме</string>
+    <string name="upscaler_anime_desc">Для аниме и мультяшных изображений</string>
+    <string name="upscaler_realistic">Реалистичный</string>
+    <string name="upscaler_realistic_desc">Для реалистичных фотографий</string>
+    <string name="image_upscale">Увеличение изображения</string>
+    <string name="upscale">Увеличить</string>
+    <string name="add_image">Добавить изображение</string>
+    <string name="clear_image">Убрать изображение</string>
+    <string name="save_image">Сохранить изображение</string>
+    <string name="selected_image">Выбранное изображение</string>
+    <string name="upscaled_image">Увеличенное изображение</string>
+    <string name="click_to_add_image">Нажмите, чтобы добавить изображение для увеличения</string>
+    <string name="image_resolution_too_large">Слишком большое разрешение (%1$d×%2$d), выберите изображение меньше 2048x2048</string>
+    <string name="failed_to_load_image">Не удалось загрузить изображение: %s</string>
+    <string name="model_download_channel">Скачивание моделей</string>
+    <string name="model_download_channel_desc">Уведомления о ходе скачивания моделей</string>
+    <string name="downloading_model">Скачивание: %s</string>
+    <string name="download_complete">Скачивание завершено</string>
+    <string name="download_failed">Не удалось скачать</string>
+    <string name="download_background_hint">Скачивание продолжается в фоне. Можно перейти в другие приложения.</string>
+    <string name="switch_resolution">Сменить разрешение</string>
+    <string name="switch_resolution_hint">При смене разрешения бэкенд перезапустится, а текущая генерация прервётся. Продолжить?</string>
+    <string name="resolution">Разрешение</string>
+    <string name="aspect_ratio">Соотношение сторон</string>
+    <string name="aspect_ratio_custom">Своё</string>
+    <string name="aspect_ratio_custom_title">Своё соотношение сторон</string>
+    <string name="aspect_ratio_custom_hint">Введите два целых положительных числа (например, 21 9)</string>
+    <string name="aspect_ratio_invalid">Неверное соотношение. Нужны два целых положительных числа.</string>
+    <string name="scheduler">Планировщик</string>
+    <string name="extracting">Распаковка…</string>
+
+    <!-- History migration -->
+    <string name="migration_title">Импорт истории</string>
+    <string name="migration_subtitle">При первом запуске нужно импортировать существующую историю. Не закрывайте приложение до завершения.</string>
+    <string name="migration_progress">%1$d / %2$d</string>
+    <string name="migration_current_model">Текущая модель: %1$s</string>
+    <string name="migration_failed_title">Не удалось импортировать</string>
+    <string name="migration_retry">Повторить</string>
+    <string name="migration_skip">Пропустить</string>
+    <string name="migration_skip_warning">Если пропустить, старые записи не будут видны в новой истории.</string>
+
+    <!-- History backup -->
+    <string name="backup_restore">Резервная копия и восстановление</string>
+    <string name="backup_hint">Экспортируйте историю генераций (изображения и параметры) в файл ZIP или импортируйте резервную копию, чтобы объединить её с текущей историей. Дубликаты пропускаются автоматически.</string>
+    <string name="backup_stats_all">Всего изображений: %1$d (%2$s)</string>
+    <string name="backup_stats_favorites">В избранном: %1$d (%2$s)</string>
+    <string name="backup_scope_all">Всё</string>
+    <string name="backup_scope_favorites">Только избранное</string>
+    <string name="backup_export">Экспорт</string>
+    <string name="backup_import">Импорт</string>
+    <string name="backup_preparing">Подготовка…</string>
+    <string name="backup_exporting">Экспорт: %1$d / %2$d</string>
+    <string name="backup_importing">Импорт: %1$d / %2$d</string>
+    <string name="backup_export_done">Экспортировано изображений: %1$d</string>
+    <string name="backup_import_done">Импортировано: %1$d, пропущено дубликатов: %2$d, не удалось: %3$d</string>
+    <string name="backup_import_orphan_note">Моделей из этой копии, которые не установлены: %1$d. Их записи импортированы и доступны через фильтр истории («Все модели»).</string>
+    <string name="backup_failed">Не удалось выполнить операцию: %1$s</string>
+    <string name="backup_invalid_file">Это не файл резервной копии Local Dream</string>
+    <string name="delete_keep_history">Сохранить историю генераций</string>
+    <string name="delete_keep_history_hint">История останется доступной на странице истории после удаления модели</string>
+
+    <!-- History filter -->
+    <string name="history_filter_apply">Применить</string>
+    <string name="history_filter_reset">Сбросить</string>
+    <string name="history_filter_models">Модели</string>
+    <string name="history_filter_current_model_only">Только текущая модель</string>
+    <string name="history_filter_all_models">Все модели</string>
+    <string name="history_filter_all">Все</string>
+    <string name="history_filter_favorites">Избранное</string>
+    <string name="history_filter_favorite">В избранном</string>
+    <string name="history_filter_not_favorite">Не в избранном</string>
+    <string name="history_filter_modes">Режимы</string>
+    <string name="history_filter_time_range">Период</string>
+    <string name="history_filter_time_any">Любое время</string>
+    <string name="history_filter_size">Размер</string>
+    <string name="history_filter_scheduler">Планировщик</string>
+    <string name="history_filter_device">Устройство</string>
+    <string name="history_filter_prompt_search">Промпт содержит…</string>
+    <string name="history_filter_sort">Сортировка</string>
+    <string name="history_filter_sort_desc">Сначала новые</string>
+    <string name="history_filter_sort_asc">Сначала старые</string>
+    <string name="history_view_filter">Фильтр</string>
+
+    <!-- Permissions -->
+    <string name="permission_storage_required">Чтобы сохранять изображения, нужен доступ к хранилищу</string>
+    <string name="permission_notification_required">Для генерации в фоне нужно разрешение на уведомления</string>
+
+    <!-- Run Screen extras -->
+    <string name="gpu_runtime_warning_title">Предупреждение о работе на GPU</string>
+    <string name="please_crop_first">Сначала обрежьте изображение</string>
+    <string name="no_image_available">Нет изображения</string>
+    <string name="image_load_failed">Не удалось загрузить изображение</string>
+
+    <!-- Report -->
+    <string name="report">Пожаловаться</string>
+    <string name="report_image_confirm">Пожалуйтесь на это изображение, если считаете его неприемлемым. Параметры и изображение будут отправлены на сервер для проверки.</string>
+    <string name="report_success">Спасибо за сообщение.</string>
+    <string name="report_failed">Не удалось отправить жалобу</string>
+
+    <!-- Error messages extras -->
+    <string name="error_title">Ошибка</string>
+    <string name="ok">ОК</string>
+    <string name="error_with_detail">Ошибка: %s</string>
+    <string name="save_failed_detail">Не удалось сохранить: %s</string>
+    <string name="img2img_failed_detail">Ошибка img2img: %s</string>
+    <string name="failed_to_start_backend">Не удалось запустить бэкенд: %s</string>
+    <string name="dit_engine_missing">Движок DiT не установлен</string>
+    <string name="z_image_turbo_description">DiT 6B, 8 шагов.</string>
+    <string name="flux2_klein_description">DiT 4B, 4 шага.</string>
+    <string name="flux2_klein_9b_description">DiT 9B, 4 шага.</string>
+    <string name="flux3_description">DiT 6B, 16 шагов.</string>
+    <string name="qwen_image_2_1_description">DiT FP8 с Qwen3-VL-8B, 20 шагов.</string>
+    <string name="qwen_image_2_1_turbo_description">DiT FP8 с Qwen3-VL-8B, 8 шагов.</string>
+    <string name="krea_2_turbo_description">DiT 12B, 8 шагов.</string>
+    <string name="minimax_h3_image_description">Экспериментально. DiT 20B INT4 с Qwen3-VL-8B, 6 шагов (4 — быстрее, но с чуть меньшей детализацией). После первого запуска займёт ещё 0,4 ГБ. Нельзя использовать в ЕС, Великобритании, Южной Корее и США.</string>
+    <string name="minimax_h3_image_license_notice">Поддержка этой модели экспериментальная. Модель распространяется по лицензии MiniMax-H3-Image Community License, которая не действует в Европейском союзе, Великобритании, Южной Корее и Соединённых Штатах.</string>
+    <string name="minimax_h3_image_license_consent">Я не буду использовать эту модель и созданные с её помощью изображения в ЕС, Великобритании, Южной Корее и США и буду соблюдать ограничения на использование из раздела V и приложения A (Exhibit A) лицензии.</string>
+    <string name="read_license">Полный текст лицензии</string>
+    <string name="anima_turbo_description">Аниме-DiT 2B с Qwen3 0.6B, 8 шагов. Некоммерческая лицензия.</string>
+    <string name="anima_turbo_gptaq_description">Более высокое качество. Аниме-DiT 2B INT4 (GPTAQ) с Qwen3 0.6B, 8 шагов. Некоммерческая лицензия.</string>
+    <string name="anima_turbo_gptq_description">Стабильная. Аниме-DiT 2B INT4 (GPTQ) с Qwen3 0.6B, 8 шагов. Некоммерческая лицензия.</string>
+    <string name="add_custom_dit_model">Добавить модель DiT</string>
+    <string name="custom_dit_model_hint">Выберите веса DiT (.safetensors или .gguf) и файлы к ним. Текстовый энкодер, VAE и токенизатор можно не указывать, если уже установлена модель того же типа: они будут взяты из неё.</string>
+    <string name="custom_dit_model_type">Тип модели</string>
+    <string name="custom_dit_weights">Веса DiT</string>
+    <string name="custom_dit_convrot">Веса ConvRot INT4 (Snapdragon 8 Gen 2/3)</string>
+    <string name="custom_dit_reuse_from">Используется из %s</string>
+    <string name="custom_dit_file_required">Обязательно</string>
+    <string name="custom_dit_copying">Копирование файлов модели…</string>
+    <string name="flux_edit">Правка</string>
+    <string name="flux_base_image">Основа</string>
+    <string name="flux_reference_images">Референс</string>
+    <string name="flux_add_reference">Добавить референс</string>
+    <string name="executable_not_found">Исполняемый файл не найден: %s</string>
+    <string name="cannot_open_file">Не удалось открыть выбранный файл</string>
+    <string name="only_qualcomm_npu">Свои модели для NPU поддерживаются только на устройствах Qualcomm</string>
+    <string name="conversion_need_sd15">Используйте модель SD1.5 в формате safetensors</string>
+    <string name="converting_with_line">Преобразование: %s</string>
+
+    <!-- Temp file cleanup -->
+    <string name="clean_temp_files">Удалить временные файлы</string>
+    <string name="clean_temp_confirm">Освободить %s, удалив временные файлы (прерванные скачивания и рабочие буферы)?</string>
+    <string name="clean_temp_none">Временных файлов нет</string>
+    <string name="clean_temp_done">Освобождено %s</string>
+
+    <!-- Device link (remote control between two devices) -->
+    <string name="remote_link">Связь устройств</string>
+    <string name="remote_host_section">Режим хоста (модели работают на этом устройстве)</string>
+    <string name="remote_host_hint">Позволяет другому устройству с Local Dream в той же сети просматривать модели этого устройства и создавать с их помощью изображения. Пока включён режим хоста, порт управления (8808) и порт генерации (8081) открыты для вашей локальной сети.</string>
+    <string name="remote_host_start">Включить режим хоста</string>
+    <string name="remote_host_stop">Выключить режим хоста</string>
+    <string name="remote_host_addresses">Адрес этого устройства</string>
+    <string name="remote_no_network">Сетевой адрес не найден. Сначала подключитесь к Wi-Fi.</string>
+    <string name="remote_host_serving">Работает модель: %1$s</string>
+    <string name="remote_host_no_model">Модель не загружена</string>
+    <string name="remote_connect_section">Подключение к хосту (это устройство — пульт управления)</string>
+    <string name="remote_connect_hint">Введите адрес, показанный на устройстве-хосте. В списке появятся модели хоста, а генерация будет выполняться на нём.</string>
+    <string name="remote_host_field">Адрес хоста</string>
+    <string name="remote_connect">Подключиться</string>
+    <string name="remote_disconnect">Отключиться</string>
+    <string name="remote_refresh_models">Обновить список моделей</string>
+    <string name="remote_refresh_models_short">Обновить</string>
+    <string name="remote_connect_failed_unreachable">Хост недоступен. Проверьте адрес и убедитесь, что режим хоста включён.</string>
+    <string name="remote_connected_to">Подключено к %1$s</string>
+    <string name="remote_banner_connected">Модели с %1$s</string>
+    <string name="remote_banner_offline">Хост недоступен</string>
+    <string name="remote_select_failed">Не удалось запустить модель на хосте</string>
+    <string name="remote_port_hint">Порт управления по умолчанию: %1$d. Чтобы указать другой, введите адрес:порт.</string>
+    <string name="remote_host_notify_title">Режим хоста включён</string>
+    <string name="remote_host_notify">Local Dream можно управлять из вашей локальной сети</string>
+    <string name="remote_screen_shield">Чёрный экран (без сна)</string>
+    <string name="remote_screen_shield_exit">Нажмите, чтобы выйти</string>
+    <string name="ultrafix_import_action">Импортировать изображение</string>
+    <string name="ultrafix_import_title">Импорт изображения для UltraFix</string>
+    <string name="ultrafix_import_requirement">Длинная сторона — до %1$d. Для UltraFix длинная сторона должна быть больше 1024, а короткая — не меньше %2$d; изображения меньшего размера можно сначала увеличить.</string>
+    <string name="ultrafix_import_output">Размер результата: %1$d×%2$d</string>
+    <string name="ultrafix_import_scale">Масштаб: %1$d%%</string>
+    <string name="ultrafix_longpress_hint">Совет: нажмите и удерживайте кнопку увеличения или UltraFix, чтобы импортировать своё изображение.</string>
+    <string name="draw_title">Рисование</string>
+    <string name="draw_done">Готово</string>
+    <string name="draw_original_background">Исходный фон</string>
+    <string name="draw_clear_title">Очистить холст</string>
+    <string name="draw_clear_message">Удалить всё нарисованное?</string>
+    <string name="draw_clear_confirm">Очистить</string>
+    <string name="draw_size">Размер: %1$d</string>
+    <string name="draw_transparency">Прозр.: %1$d%%</string>
+    <string name="draw_blur">Размытие: %1$d</string>
+    <string name="draw_pipette">Пипетка</string>
+    <string name="draw_eraser">Ластик</string>
+    <string name="draw_new_layer">Новый слой</string>
+    <string name="draw_zoom">Масштаб</string>
+    <string name="draw_touch_mode">Режим касания</string>
+    <string name="draw_clear_all">Очистить всё</string>
+    <string name="draw_select_color">Выбрать цвет</string>
+    <string name="draw_result">Результат:</string>
+    <string name="draw_select">Выбрать</string>
+    <!-- Model storage location -->
+    <string name="model_storage">Хранение моделей</string>
+    <string name="model_storage_internal">Хранилище приложения</string>
+    <string name="model_storage_internal_hint">Доступно только Local Dream. Удаляется вместе с приложением.</string>
+    <string name="model_storage_public_hint">Видно в файловых менеджерах и остаётся после удаления приложения. Другие приложения с доступом ко всем файлам смогут использовать эти модели, не скачивая их снова. Нужен доступ ко всем файлам.</string>
+    <string name="model_storage_public_unsupported">Нужен Android 11 или новее.</string>
+    <string name="model_storage_access_lost">Доступ ко всем файлам отключён, поэтому модели в папке Download прочитать нельзя.</string>
+    <string name="model_storage_grant">Предоставить доступ</string>
+    <string name="model_storage_no_access">Доступ ко всем файлам не предоставлен</string>
+    <string name="model_storage_busy">Сначала дождитесь окончания скачивания и генерации</string>
+    <string name="model_storage_move_title">Переместить модели?</string>
+    <string name="model_storage_move_confirm">Модели и эмбеддинги (%1$s) будут перемещены в %2$s. Не закрывайте Local Dream до завершения.</string>
+    <string name="model_storage_moving">Перемещение моделей…</string>
+    <string name="model_storage_moved">Модели перемещены</string>
+    <string name="model_storage_move_failed">Не удалось переместить</string>
+    <string name="model_storage_pending">Перемещение в %1$s не завершилось, поэтому часть моделей осталась в другом месте. Выберите место выше, чтобы закончить перемещение или вернуть модели обратно.</string>
+    <string name="model_storage_name_clash">Папка Download не различает прописные и строчные буквы, поэтому эти элементы перезаписали бы другую модель или эмбеддинг: %1$s. Сначала переименуйте или удалите их.</string>
+    <string name="model_storage_conflict">В %1$s уже есть %2$s. Удалите одну из копий и попробуйте снова.</string>
+    <string name="model_storage_moving_blocked">Модели перемещаются. Попробуйте снова, когда перемещение завершится.</string>
+    <string name="developer_options">Для разработчиков</string>
+    <string name="developer_options_hint">Переменные среды для нативного бэкенда, по одной ИМЯ=ЗНАЧЕНИЕ в строке. Принимаются только имена GGML_* и LOCALDREAM_*. Применяются при следующем запуске бэкенда и сохраняются после перезапуска. Пример: GGML_HEXAGON_VERBOSE=1, GGML_SCHED_DEBUG=2, GGML_HEXAGON_PROFILE=1</string>
+    <string name="developer_options_ignored">Пропущено (не GGML_* или LOCALDREAM_* вида ИМЯ=ЗНАЧЕНИЕ): %1$s</string>
+    <string name="dev_hmx_off">Отключить HMX (только HVX)</string>
+    <string name="dev_hmx_off_desc">GGML_HEXAGON_NHMX=0. Всё, что может работать на HMX, использует HVX. Матричному умножению ConvRot нужен HMX, поэтому с моделью ConvRot это, скорее всего, не сработает или перейдёт на CPU; используйте вместе с настройкой ConvRot ниже.</string>
+    <string name="dev_fa_hvx">Flash attention без HMX</string>
+    <string name="dev_fa_hvx_desc">GGML_HEXAGON_FA_SELECT=1. Attention выполняется на HVX вместо HMX.</string>
+    <string name="dev_mm_no_hmx">Матричное умножение без HMX</string>
+    <string name="dev_mm_no_hmx_desc">GGML_HEXAGON_MM_SELECT=2. Обычное матричное умножение (bf16/f16/квантованное) не использует HMX. На ConvRot не влияет.</string>
+    <string name="dev_convrot_off">Отключить ConvRot</string>
+    <string name="dev_convrot_off_desc">Запускать DiT без --dit_convrot. Учитывается, только если рядом с файлом ConvRot в папке модели есть dit.safetensors или dit.gguf; иначе игнорируется (см. лог).</string>
+    <string name="dev_convrot_cpu">Умножение ConvRot на CPU (без HMX)</string>
+    <string name="dev_convrot_cpu_desc">GGML_HEXAGON_CONVROT_CPU=1. Матричное умножение ConvRot выполняется на CPU (скалярное произведение int8) вместо ядра HMX. Очень медленно: выберите маленький размер и мало шагов. Если серое изображение исчезнет, причина в ядре HMX ConvRot.</string>
+    <string name="dev_vae_cpu">Декодировать VAE на CPU</string>
+    <string name="dev_vae_cpu_desc">LOCALDREAM_VAE_CPU=1. VAE декодирует на CPU вместо HTP. Медленно и требует памяти. Помогает отличить неисправный VAE от неисправного DiT.</string>
+    <string name="dev_fast_rope_off">Отключить объединение RoPE</string>
+    <string name="dev_fast_rope_off_desc">LOCALDREAM_FAST_ROPE=0. Нормализация QK и RoPE выполняются отдельными операциями. Ядро QKNORM_ROPE ниже тогда тоже не используется.</string>
+    <string name="dev_fast_modulate_off">Отключить объединение adaLN</string>
+    <string name="dev_fast_modulate_off_desc">LOCALDREAM_FAST_MODULATE=0. LayerNorm, модуляция и гейты выполняются отдельными операциями.</string>
+    <string name="dev_fast_qknorm_off">Отключить ядро QKNORM_ROPE с DMA</string>
+    <string name="dev_fast_qknorm_off_desc">LOCALDREAM_FAST_QKNORM=0. Объединённая операция RoPE использует ядро из test10/test11.</string>
+    <string name="dev_fast_gelu_off">Отключить объединение GELU</string>
+    <string name="dev_fast_gelu_off_desc">LOCALDREAM_FAST_GELU=0. GELU (Anima) и SwiGLU (Qwen Image 2.1) выполняются отдельными операциями после матричного умножения ConvRot.</string>
+    <string name="dev_fast_attn_off">Отключить быстрый flash attention</string>
+    <string name="dev_fast_attn_off_desc">LOCALDREAM_FAST_ATTN=0. Attention использует ядро hmx-pipe из test12 с копированиями перед ним.</string>
+    <string name="dev_fast_vae_off">Отключить быстрое ядро VAE</string>
+    <string name="dev_fast_vae_off_desc">LOCALDREAM_FAST_VAE=0. RMS_NORM_MUL_SILU в Wan VAE (Anima, Qwen Image, Krea 2) использует ядро из test13.</string>
+    <string name="dev_fast_load_off">Отключить быструю загрузку весов</string>
+    <string name="dev_fast_load_off_desc">LOCALDREAM_FAST_LOAD=0. Веса записываются в HTP по одному тензору, а файл DiT Anima не читается заранее.</string>
+    <string name="dev_fast_stream_off">Отключить потоковую загрузку весов из ОЗУ</string>
+    <string name="dev_fast_stream_off_desc">LOCALDREAM_FAST_STREAM=0. Веса DiT, которые не помещаются в адресное пространство DSP, на каждом шаге снова читаются из хранилища без упреждающего чтения.</string>
+    <string name="dev_profile_summary">Профиль: только итоги</string>
+    <string name="dev_profile_summary_desc">GGML_HEXAGON_PROFILE=4. В лог пишется время по типам операций для каждого этапа (текстовый энкодер, DiT, VAE), а не строка на каждую операцию, поэтому лог остаётся коротким.</string>
+</resources>

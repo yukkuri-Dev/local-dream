@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "Config.hpp"
@@ -94,6 +95,7 @@ struct ServerOptions {
   bool anima_seq_dit = false;  // (anima+lowram) never co-resident DiT halves
   bool upscaler_mode = false;
   bool convert_mode = false;
+  std::string pack_weights;  // DiT file to pack, then exit
   // Run all three DiT modules on the Hexagon NPU.
   std::string dit_backend = "diffusion=HTP0,te=HTP0,vae=HTP0";
   bool dit_convrot = false;
@@ -125,6 +127,7 @@ static void showHelp() {
          "  stable_diffusion_core --upscaler_mode [--lib_dir <dir>] "
          "[options]\n"
          "  stable_diffusion_core --convert <dir> [--clip_skip_2]\n"
+         "  stable_diffusion_core --pack_weights <file> --lib_dir <dir>\n"
          "\n"
          "Modes:\n"
          "  --type <type>          Model format: sd15cpu (MNN), sd15npu "
@@ -134,6 +137,9 @@ static void showHelp() {
          "  --upscaler_mode        Upscale-only server, no diffusion model\n"
          "  --convert <dir>        Convert model.safetensors in <dir> to MNN "
          "and exit\n"
+         "  --pack_weights <file>  Make a ConvRot INT4 DiT file smaller, without "
+         "loss,\n"
+         "                         and exit\n"
          "\n"
          "Paths:\n"
          "  --model_dir <dir>      Directory with the fixed per-type model "
@@ -191,6 +197,7 @@ static ServerOptions processCommandLine(int argc, char **argv) {
     OPT_LOWRAM,
     OPT_ANIMA_SEQ_DIT,
     OPT_DIT_CONVROT,
+    OPT_PACK_WEIGHTS,
     OPT_LOG_LEVEL
   };
   static struct pal::Option s_longOptions[] = {
@@ -212,6 +219,7 @@ static ServerOptions processCommandLine(int argc, char **argv) {
       {"lowram", pal::no_argument, NULL, OPT_LOWRAM},
       {"anima_seq_dit", pal::no_argument, NULL, OPT_ANIMA_SEQ_DIT},
       {"dit_convrot", pal::no_argument, NULL, OPT_DIT_CONVROT},
+      {"pack_weights", pal::required_argument, NULL, OPT_PACK_WEIGHTS},
       {"log_level", pal::required_argument, NULL, OPT_LOG_LEVEL},
       {NULL, 0, NULL, 0}};
 
@@ -279,6 +287,9 @@ static ServerOptions processCommandLine(int argc, char **argv) {
       case OPT_DIT_CONVROT:
         opts.dit_convrot = true;
         break;
+      case OPT_PACK_WEIGHTS:
+        opts.pack_weights = pal::g_optArg;
+        break;
       case OPT_LOG_LEVEL:
         logLevel = sample_app::parseLogLevel(pal::g_optArg);
         if (logLevel != QNN_LOG_LEVEL_MAX) {
@@ -291,7 +302,10 @@ static ServerOptions processCommandLine(int argc, char **argv) {
     }
   }
 
-  if (opts.upscaler_mode || opts.convert_mode) return opts;
+  if (!opts.pack_weights.empty() && opts.lib_dir.empty())
+    showHelpAndExit("Missing --lib_dir for DiT");
+  if (opts.upscaler_mode || opts.convert_mode || !opts.pack_weights.empty())
+    return opts;
 
   if (typeStr == "sd15cpu")
     opts.type = ServerOptions::ModelType::kSd15Cpu;
@@ -360,6 +374,44 @@ static void runConvertMode(const ServerOptions &opts) {
 
   generateMNNModels(opts.model_dir, model_name, opts.convert_clip_skip_2, loras,
                     lora_weights);
+}
+
+// Replaces a DiT file by one with packed weights (dit_engine_api). The new file
+// is complete before it takes the place of the old one, so an interruption does
+// no harm. Prints "packing <percent>" lines for the app.
+static int runPackWeights(const ServerOptions &opts) {
+  void *handle = nullptr;
+  const dit_engine_api *api = PipelineDit::loadEngine(
+      (std::filesystem::path(opts.lib_dir) / "libdit_engine.so").string(),
+      &handle);
+  if (!api) return EXIT_FAILURE;
+  const std::string output = opts.pack_weights + ".packing";
+  const auto report = [](uint64_t done, uint64_t total, void *user_data) {
+    int &last = *static_cast<int *>(user_data);
+    const int percent = total > 0 ? static_cast<int>(done * 100 / total) : 0;
+    if (percent != last) {
+      last = percent;
+      std::cout << "packing " << percent << std::endl;
+    }
+    return true;
+  };
+  int percent = -1;
+  const int n_threads =
+      std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+  const int result = api->pack_weights(opts.pack_weights.c_str(), output.c_str(),
+                                       n_threads, report, &percent);
+  std::error_code error;
+  if (result < 0) {
+    std::cerr << "ERROR: packing failed: " << api->last_error(nullptr) << "\n";
+  } else if (result > 0) {
+    std::filesystem::rename(output, opts.pack_weights, error);
+    if (error) {
+      std::cerr << "ERROR: packing failed: " << error.message() << "\n";
+      std::filesystem::remove(output, error);
+      return EXIT_FAILURE;
+    }
+  }
+  return result < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 // Verifies the fixed per-type file layout under --model_dir and constructs
@@ -862,6 +914,7 @@ int main(int argc, char **argv) {
     runConvertMode(opts);
     return EXIT_SUCCESS;
   }
+  if (!opts.pack_weights.empty()) return runPackWeights(opts);
 
   std::unique_ptr<TextEncoder> text_encoder;
   std::unique_ptr<Pipeline> pipeline;

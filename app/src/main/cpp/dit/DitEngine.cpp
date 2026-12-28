@@ -19,6 +19,7 @@
 
 #include "core/file_readahead.h"
 #include "ggml-backend.h"
+#include "model_io/safetensors_packing.h"
 #include "stable-diffusion.h"
 
 namespace {
@@ -536,6 +537,19 @@ void engine_set_preview_interval(dit_ctx *ctx, int interval) {
   if (ctx) ctx->preview_interval = interval;
 }
 
+int engine_pack_weights(const char *input, const char *output, int n_threads,
+                        dit_pack_progress_cb progress, void *user_data) {
+  std::string error;
+  const auto report = [&](uint64_t done, uint64_t total) {
+    return progress == nullptr || progress(done, total, user_data);
+  };
+  if (sd::pack_safetensors_file(input, output, n_threads, report, error))
+    return 1;
+  if (error.empty()) return 0;
+  g_create_error = error;
+  return -1;
+}
+
 const dit_engine_api g_api = {
     DIT_ENGINE_ABI_VERSION,
     engine_create,
@@ -545,6 +559,7 @@ const dit_engine_api g_api = {
     engine_last_error,
     engine_set_log_callback,
     engine_set_preview_interval,
+    engine_pack_weights,
 };
 
 }  // namespace

@@ -22,6 +22,26 @@
 // SDXL and Anima need. Android limits dimensions to the HTP/VAE-safe grid.
 class PipelineDit : public Pipeline {
  public:
+  // Null on failure, with the reason in the log. `handle` is for dlclose().
+  static const dit_engine_api *loadEngine(const std::string &path,
+                                          void **handle) {
+    *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!*handle) {
+      QNN_ERROR("dlopen %s failed: %s", path.c_str(), dlerror());
+      return nullptr;
+    }
+    auto get_api = reinterpret_cast<dit_engine_get_api_fn>(
+        dlsym(*handle, DIT_ENGINE_ENTRY_SYMBOL));
+    if (!get_api) {
+      QNN_ERROR("engine entry point missing: %s", dlerror());
+      return nullptr;
+    }
+    const dit_engine_api *api = get_api(DIT_ENGINE_ABI_VERSION);
+    if (!api)
+      QNN_ERROR("engine ABI mismatch; core wants v%d", DIT_ENGINE_ABI_VERSION);
+    return api;
+  }
+
   PipelineDit(TextEncoder &text_encoder, const std::string &model_dir,
               std::string engine_path, std::string diffusion_model_path,
               std::string llm_path, std::string llm_vision_path,
@@ -49,22 +69,8 @@ class PipelineDit : public Pipeline {
   }
 
   bool initialize() override {
-    handle_ = dlopen(engine_path_.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle_) {
-      QNN_ERROR("dlopen %s failed: %s", engine_path_.c_str(), dlerror());
-      return false;
-    }
-    auto get_api = reinterpret_cast<dit_engine_get_api_fn>(
-        dlsym(handle_, DIT_ENGINE_ENTRY_SYMBOL));
-    if (!get_api) {
-      QNN_ERROR("engine entry point missing: %s", dlerror());
-      return false;
-    }
-    api_ = get_api(DIT_ENGINE_ABI_VERSION);
-    if (!api_) {
-      QNN_ERROR("engine ABI mismatch; core wants v%d", DIT_ENGINE_ABI_VERSION);
-      return false;
-    }
+    api_ = loadEngine(engine_path_, &handle_);
+    if (!api_) return false;
     api_->set_log_callback(&PipelineDit::forwardLog, nullptr);
 
     dit_ctx_params params{};

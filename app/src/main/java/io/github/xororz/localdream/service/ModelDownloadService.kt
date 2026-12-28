@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.R
+import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelStorage
 import io.github.xororz.localdream.utils.Http
@@ -282,7 +283,8 @@ class ModelDownloadService : Service() {
         for ((remote, local) in parts) {
             val dest = File(modelDir, local)
             val expected = sizes[remote] ?: -1L
-            if (dest.exists() && expected > 0 && dest.length() == expected) {
+            // A DiT that was packed here is complete too, although it is smaller than the published file.
+            if (dest.exists() && expected > 0 && (dest.length() == expected || DitEngine.isPacked(dest))) {
                 completedBytes += expected
                 Log.i(TAG, "Package file already complete: $local")
                 continue

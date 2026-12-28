@@ -201,7 +201,7 @@ index c93f368..e9c2757 100644
  }  // namespace sd::ggml_graph_cut
  
 diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
-index 7c69236..510e7d0 100644
+index 7c69236..760d98c 100644
 --- a/src/core/ggml_runner.cpp
 +++ b/src/core/ggml_runner.cpp
 @@ -387,7 +387,12 @@ bool GGMLRunner::resolve_graph_cut_plan(ggml_cgraph* gf,
@@ -218,19 +218,471 @@ index 7c69236..510e7d0 100644
      return true;
  }
  
+@@ -930,7 +935,17 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         }
+     };
+     std::optional<Tensor<float>> output = Tensor<float>();
++    std::vector<DeviceMemoryRequest> finished_requests;  // of the segment before
++    auto refill = [&](size_t finished) {
++        if (!finished_requests.empty()) {
++            weights.refill(finished, finished_requests.front());
++            finished_requests.clear();
++        }
++    };
+     for (size_t index = 0; index < plan.segments.size(); ++index) {
++        if (index > 0) {
++            refill(index - 1);
++        }
+         const auto& segment = plan.segments[index];
+         const bool last     = index + 1 == plan.segments.size();
+         auto fail_segment   = [&](const char* phase) {
+@@ -1000,7 +1015,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         // The device can have enough memory for the workspace, but with weights in the middle of it. Then the
+         // workspace's place comes first and the weights go where they fit.
+         auto allocate_before_weights = [&]() {
+-            if (segmented || measurement.scheduler || !sd_fast_kernel_enabled("LOCALDREAM_FAST_STREAM")) {
++            if (measurement.scheduler || !sd_fast_kernel_enabled("LOCALDREAM_FAST_STREAM")) {
+                 return false;
+             }
+             LOG_INFO("%s: no room for the workspace in one piece, loading the weights again around it", get_desc().c_str());
+@@ -1047,7 +1062,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         timer.mark(timing_.workspace);
+         copy_data_to_backend_tensor(segment_graph, false);
+         timer.mark(timing_.inputs);
+-        const auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
++        auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
+         auto load_next               = [&]() {
+             if (!prefetch_requests.empty()) {
+                 weights.enqueue_next(index, prefetch_requests.front());
+@@ -1077,7 +1092,9 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         timer.mark(timing_.output);
+         // Final outputs and their callbacks may still be views of consumed cuts.
+         cut_cache_.prune(segment.future_cut_names);
++        finished_requests = std::move(prefetch_requests);
+     }
++    refill(plan.segments.size() - 1);
+     if (segments_changed || peak_compute_bytes != logged_compute_bytes_) {
+         for (const auto& entry : peak_compute_bytes) {
+             LOG_VERBOSE("%s compute buffer size: %.2f MB(%s) on %s (peak across %zu segment%s)",
+diff --git a/src/core/overlapping_worker.h b/src/core/overlapping_worker.h
+new file mode 100644
+index 0000000..6c9e3ee
+--- /dev/null
++++ b/src/core/overlapping_worker.h
+@@ -0,0 +1,109 @@
++#ifndef __SD_CORE_OVERLAPPING_WORKER_H__
++#define __SD_CORE_OVERLAPPING_WORKER_H__
++
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <set>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace sd {
++    // Starts jobs one after another. A job can let the next one start while it does its last part: two of
++    // them that read from storage then keep it busy across the end of the first.
++    class OverlappingWorker {
++    public:
++        using Job = std::function<void(const std::function<void()>& let_next_start)>;
++
++        ~OverlappingWorker() {
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                stop_ = true;
++            }
++            cv_.notify_all();
++            for (auto& thread : threads_) {
++                thread.join();
++            }
++        }
++
++        // Jobs are numbered in the order they start in, the first one is 1.
++        uint64_t submit(Job job) {
++            uint64_t ticket;
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                jobs_.push_back(std::move(job));
++                ticket = ++submitted_;
++            }
++            while (threads_.size() < THREADS) {
++                threads_.emplace_back([this] { run(); });
++            }
++            cv_.notify_all();
++            return ticket;
++        }
++
++        // This job and all before it.
++        bool finished(uint64_t ticket) const {
++            std::lock_guard<std::mutex> lock(mutex_);
++            return finished_ >= ticket;
++        }
++
++        void wait(uint64_t ticket) const {
++            std::unique_lock<std::mutex> lock(mutex_);
++            cv_.wait(lock, [&] { return finished_ >= ticket; });
++        }
++
++    private:
++        static constexpr size_t THREADS = 2;
++
++        mutable std::mutex mutex_;
++        mutable std::condition_variable cv_;
++        std::deque<Job> jobs_;
++        uint64_t submitted_ = 0;
++        uint64_t started_   = 0;
++        uint64_t finished_  = 0;
++        std::set<uint64_t> finished_early_;  // while one before them still runs
++        bool may_start_ = true;
++        bool stop_      = false;
++        std::vector<std::thread> threads_;
++
++        void run() {
++            std::unique_lock<std::mutex> lock(mutex_);
++            while (true) {
++                cv_.wait(lock, [this] { return (stop_ && jobs_.empty()) || (may_start_ && !jobs_.empty()); });
++                if (jobs_.empty()) {
++                    return;
++                }
++                auto job = std::move(jobs_.front());
++                jobs_.pop_front();
++                const uint64_t ticket = ++started_;
++                may_start_            = false;
++                bool holds_others     = true;
++                lock.unlock();
++                job([&] {
++                    std::lock_guard<std::mutex> guard(mutex_);
++                    if (holds_others) {
++                        holds_others = false;
++                        may_start_   = true;
++                        cv_.notify_all();
++                    }
++                });
++                job = nullptr;
++                lock.lock();
++                if (holds_others) {
++                    may_start_ = true;
++                }
++                finished_early_.insert(ticket);
++                while (!finished_early_.empty() && *finished_early_.begin() == finished_ + 1) {
++                    finished_early_.erase(finished_early_.begin());
++                    ++finished_;
++                }
++                cv_.notify_all();
++            }
++        }
++    };
++}
++
++#endif  // __SD_CORE_OVERLAPPING_WORKER_H__
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+index 7c85ed5..59bb194 100644
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -1,6 +1,7 @@
+ #include "core/segment_weight_pipeline.h"
+ 
+ #include <algorithm>
++#include <unordered_map>
+ #include <utility>
+ 
+ #include "core/ggml_graph_cut.h"
+@@ -44,6 +45,20 @@ namespace sd {
+                 }
+             }
+         }
++        std::unordered_map<ggml_tensor*, size_t> users;
++        for (const auto& segment : segment_params_) {
++            for (ggml_tensor* param : segment) {
++                ++users[param];
++            }
++        }
++        own_params_.resize(segment_params_.size());
++        for (size_t segment_index = 0; segment_index < segment_params_.size(); ++segment_index) {
++            for (ggml_tensor* param : segment_params_[segment_index]) {
++                if (users[param] == 1) {
++                    own_params_[segment_index].push_back(param);
++                }
++            }
++        }
+         finished_params_.resize(segment_params_.size());
+         std::unordered_set<ggml_tensor*> used_later;
+         for (size_t segment_index = segment_params_.size(); segment_index-- > 0;) {
+@@ -78,6 +93,18 @@ namespace sd {
+         return is_streamed(segment_index) && manager != nullptr && manager->another_run_follows();
+     }
+ 
++    bool SegmentWeightPipeline::keeps_copy(size_t segment_index) const {
++        return is_loaded_again(segment_index) && (copied_.empty() || copied_[segment_index]);
++    }
++
++    size_t SegmentWeightPipeline::streamed_bytes() const {
++        size_t bytes = 0;
++        for (size_t i = 0; i < streaming_->segment_bytes.size(); ++i) {
++            bytes += is_streamed(i) ? streaming_->segment_bytes[i] : 0;
++        }
++        return bytes;
++    }
++
+     // If the device cannot hold all segments, some of them have to be loaded in every run. Evicting the last
+     // ones is optimal in what it loads, but then these loads follow each other without a pause while nothing
+     // is loaded during the segments before. Choose segments that are spread over the graph instead: each of
+@@ -104,6 +131,8 @@ namespace sd {
+         streaming_checked_         = true;
+         const auto [fits, total]   = manager->weight_capacity(request, all);
+         if (known && fits >= streaming_->min_capacity && fits <= streaming_->max_capacity) {
++            manager->set_streamed_bytes(streamed_bytes());
++            choose_copies();
+             return;
+         }
+         streaming_->segment_bytes = bytes;
+@@ -111,6 +140,7 @@ namespace sd {
+         streaming_->min_capacity = total;
+         streaming_->max_capacity = SIZE_MAX;
+         if (fits >= total) {
++            manager->set_streamed_bytes(0);
+             return;
+         }
+         std::vector<size_t> large;
+@@ -136,9 +166,43 @@ namespace sd {
+                 break;
+             }
+         }
++        manager->set_streamed_bytes(streamed_bytes());
+         LOG_INFO("[timing] params: %zu of %zu large segments are streamed, room for %zu of %zu MiB",
+                  static_cast<size_t>(std::count(streaming_->streamed.begin(), streaming_->streamed.end(), true)),
+                  large.size(), fits >> 20, total >> 20);
++        choose_copies();
++    }
++
++    // There may be too little RAM for copies of all streamed segments, and reading the others from the file
++    // takes longer than a segment runs. Spread them too: the time saved on the ones in between is enough for
++    // them, but not for a long row of them.
++    void SegmentWeightPipeline::choose_copies() {
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr || !manager->another_run_follows() || largest_segment_bytes_ == 0) {
++            return;
++        }
++        copied_.assign(segment_params_.size(), false);
++        std::vector<size_t> others;
++        size_t still_to_load = largest_segment_bytes_;  // a streamed one gets its memory from one before it
++        for (size_t i = 0; i < segment_params_.size(); ++i) {
++            if (is_streamed(i)) {
++                copied_[i] = manager->all_copied(segment_params_[i]);
++                if (!copied_[i]) {
++                    others.push_back(i);
++                }
++            } else if (!segment_params_[i].empty() && !manager->all_loaded(segment_params_[i])) {
++                still_to_load += streaming_->segment_bytes[i];
++            }
++        }
++        const size_t room  = manager->room_for_copies();
++        const size_t count = room > still_to_load ? std::min(others.size(), (room - still_to_load) / largest_segment_bytes_) : 0;
++        for (size_t i = 0; i < count; ++i) {
++            copied_[others[(2 * i + 1) * others.size() / (2 * count)]] = true;
++        }
++        if (!others.empty()) {
++            LOG_INFO("[timing] params: %zu more streamed segments get a copy in RAM, %zu come from the file, room for %zu MiB, %zu MiB still to load",
++                     count, others.size() - count, room >> 20, still_to_load >> 20);
++        }
+     }
+ 
+     std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order(size_t segment_index) const {
+@@ -190,13 +254,13 @@ namespace sd {
+     }
+ 
+     // False if there is no room for all of it, or if it cannot be loaded in the background.
+-    bool SegmentWeightPipeline::load_segment_ahead(size_t segment_index, size_t target, const DeviceMemoryRequest& request) {
++    bool SegmentWeightPipeline::load_segment_ahead(size_t segment_index, size_t target, const DeviceMemoryRequest& request, bool finished) {
+         auto manager = residency_manager_.lock();
+         // Take the room from those that have run, are loaded again anyway and are needed later than the target.
+         std::vector<std::vector<ggml_tensor*>> evictable;
+-        for (size_t i = segment_index; i-- > 0;) {
+-            if (is_streamed(i) && (target > segment_index || i > target)) {
+-                evictable.push_back(segment_params_[i]);
++        for (size_t i = segment_index + (finished ? 1 : 0); i-- > 0;) {
++            if (is_streamed(i) && i != target && (target > segment_index || i > target)) {
++                evictable.push_back(own_params_[i]);
+             }
+         }
+         std::vector<std::vector<ggml_tensor*>> groups;
+@@ -210,12 +274,12 @@ namespace sd {
+             }
+             groups.push_back(std::move(buffer.first));
+         }
+-        return !groups.empty() && manager->load_params_in_background(groups, is_loaded_again(target)) && complete;
++        return !groups.empty() && manager->load_params_in_background(groups, is_loaded_again(target), keeps_copy(target)) && complete;
+     }
+ 
+     // The next segment is there or on its way. Give the loader the ones after it to work on, then the model
+     // that runs after this one.
+-    void SegmentWeightPipeline::load_ahead(size_t segment_index, const DeviceMemoryRequest& request) {
++    void SegmentWeightPipeline::load_ahead(size_t segment_index, const DeviceMemoryRequest& request, bool finished) {
+         auto manager = residency_manager_.lock();
+         if (manager == nullptr) {
+             return;
+@@ -229,7 +293,7 @@ namespace sd {
+                     return;
+                 }
+             } else {
+-                loader_waits = !load_segment_ahead(segment_index, missing.front(), request);
++                loader_waits = !load_segment_ahead(segment_index, missing.front(), request, finished);
+             }
+         }
+         auto missing = next_missing_segments(segment_index);
+@@ -248,11 +312,32 @@ namespace sd {
+             missing.erase(std::remove_if(missing.begin(), missing.end(), [&](size_t i) { return !is_loaded_again(i); }),
+                           missing.end());
+         }
+-        if (!missing.empty()) {
++        if (!missing.empty() && manager->page_cache_helps()) {
+             read_ahead(missing);
+         }
+     }
+ 
++    // A segment has run and its weights are not in use any more: what is loaded in every run can go now, and
++    // the loader gets its next work before the runner starts to wait for the segment that is being loaded.
++    void SegmentWeightPipeline::refill(size_t segment_index, const DeviceMemoryRequest& request) {
++        auto manager = residency_manager_.lock();
++        if (!enabled_ || manager == nullptr) {
++            return;
++        }
++        const size_t next_segment = next_parameter_segment(segment_index);
++        if (next_segment != SIZE_MAX && manager->all_ready(segment_params_[next_segment])) {
++            return;  // no wait: enqueue_next() does the same while that segment runs
++        }
++        manager->release_used_params(finished_params_[segment_index]);
++        if (!is_streamed(segment_index) && manager->another_run_follows()) {
++            return;  // it stays
++        }
++        DeviceMemoryRequest device_request = request;
++        device_request.compute_backend     = compute_backend_;
++        device_request.owner_id            = owner_id_;
++        load_ahead(segment_index, device_request, true);
++    }
++
+     void SegmentWeightPipeline::disable() {
+         clear();
+         enabled_ = false;
+@@ -324,7 +409,12 @@ namespace sd {
+             return false;
+         }
+         segment_end();
+-        manager->evict_compute_backend_params(segment_params_[segment_index]);
++        clear();
++        std::vector<ggml_tensor*> all;
++        for (const auto& segment : segment_params_) {
++            all.insert(all.end(), segment.begin(), segment.end());
++        }
++        manager->evict_compute_backend_params(all);
+         return take_room() && segment_start(segment_index, [] { return true; });
+     }
+ 
+@@ -385,7 +475,7 @@ namespace sd {
+             }
+             if (manager->budget_holds(device_request, both) &&
+                 manager->ensure_compute_backend_capacity(device_request, params, preferred_eviction_order(segment_index), both) &&
+-                manager->load_params_in_background(groups, is_loaded_again(next_segment))) {
++                manager->load_params_in_background(groups, is_loaded_again(next_segment), keeps_copy(next_segment))) {
+                 load_ahead(segment_index, device_request);
+             } else {
+                 read_ahead(next_missing_segments(segment_index));
+diff --git a/src/core/segment_weight_pipeline.h b/src/core/segment_weight_pipeline.h
+index 3f13e18..8ea8945 100644
+--- a/src/core/segment_weight_pipeline.h
++++ b/src/core/segment_weight_pipeline.h
+@@ -36,8 +36,10 @@ namespace sd {
+         uintptr_t owner_id_             = 0;
+         std::vector<std::vector<ggml_tensor*>> segment_params_;
+         std::vector<std::vector<ggml_tensor*>> finished_params_;  // those no later segment uses
++        std::vector<std::vector<ggml_tensor*>> own_params_;       // those no other segment uses
+         std::vector<ggml_tensor*> queued_params_;
+         std::vector<ggml_tensor*> pinned_params_;
++        std::vector<bool> copied_;  // streamed segments that have a copy in RAM or are to get one
+         size_t queued_segment_ = SIZE_MAX;
+         size_t largest_segment_bytes_ = 0;
+         SegmentStreamingPlan own_streaming_;
+@@ -50,14 +52,17 @@ namespace sd {
+         size_t next_parameter_segment(size_t segment_index) const;
+         bool is_streamed(size_t segment_index) const;
+         bool is_loaded_again(size_t segment_index) const;
++        bool keeps_copy(size_t segment_index) const;
++        size_t streamed_bytes() const;
+         void plan_streaming(size_t segment_index, const DeviceMemoryRequest& request);
++        void choose_copies();
+         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order(size_t segment_index) const;
+         // The next segments with weights that are neither there nor being loaded, across the end of the graph
+         // if it runs again.
+         std::vector<size_t> next_missing_segments(size_t segment_index) const;
+         void read_ahead(const std::vector<size_t>& segments);
+-        bool load_segment_ahead(size_t segment_index, size_t target, const DeviceMemoryRequest& request);
+-        void load_ahead(size_t segment_index, const DeviceMemoryRequest& request);
++        bool load_segment_ahead(size_t segment_index, size_t target, const DeviceMemoryRequest& request, bool finished);
++        void load_ahead(size_t segment_index, const DeviceMemoryRequest& request, bool finished = false);
+         void disable();
+         void activate(size_t segment_index);
+         void clear();
+@@ -79,9 +84,12 @@ namespace sd {
+                                      const std::vector<DeviceMemoryRequest>& requests);
+         bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);
+         void segment_end();
+-        // Loads the weights of the running segment again, around the memory that take_room() takes in between.
++        // Takes all weights off the device and loads those of the running segment again, around the memory that
++        // take_room() takes in between.
+         bool segment_reload(size_t segment_index, const std::function<bool()>& take_room);
+         // Prefetch is best effort; segment_start falls back to synchronous loading.
++        // The segment is done and segment_end() was called: use the time until the next one starts.
++        void refill(size_t segment_index, const DeviceMemoryRequest& request);
+         void enqueue_next(size_t segment_index,
+                           const DeviceMemoryRequest& request);
+     };
 diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
-index a975f8d..806a6e6 100644
+index a975f8d..0bbc2ef 100644
 --- a/src/device_residency_manager.h
 +++ b/src/device_residency_manager.h
-@@ -80,6 +80,8 @@ struct DeviceResidencyManager {
+@@ -70,16 +70,22 @@ struct DeviceResidencyManager {
+     // manager does not do that. A hint: nothing has to wait for it.
+     virtual bool readahead_params(const std::vector<ggml_tensor*>& tensors) { return false; }
+     // Fill the missing ones of these weights on another thread while the device computes, each group in
+-    // buffers of its own. The caller has made room for them. Loads run one after another in the order of
++    // buffers of its own. The caller has made room for them. Loads start one after another in the order of
+     // these calls; from now on the weights count as resident, and preparing them waits for their load.
+-    // `keep_copy`: they will be evicted and needed again, so keep a copy in RAM if there is enough. False if
+-    // this manager or these weights do not support it; nothing has changed then.
+-    virtual bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) { return false; }
++    // `again`: they will be evicted and needed again. `keep_copy`: so keep a copy in RAM if there is enough.
++    // False if this manager or these weights do not support it; nothing has changed then.
++    virtual bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool again, bool keep_copy) { return false; }
+     // Allocate the memory of the missing ones of these weights on another thread: they will be loaded soon,
+     // and there is room for them. A hint.
      virtual void reserve_params_memory(const std::vector<ggml_tensor*>& tensors) {}
      // Whether enough loads are waiting already to keep the loader busy during the next segments.
      virtual bool background_loader_busy() const { return true; }
++    // How much of the weights of the graph that runs is loaded in every run.
++    virtual void set_streamed_bytes(size_t bytes) {}
++    // Whether weights that are read into the page cache are still there in the next run.
++    virtual bool page_cache_helps() const { return true; }
 +    // Until no weights are being loaded any more.
 +    virtual void wait_for_background_loads() const {}
      // Load a part of the weights of the model that runs next in the same way. False if there is nothing left
      // to load or no room for it.
      virtual bool load_next_model_part(const DeviceMemoryRequest& request) { return false; }
+@@ -92,6 +98,11 @@ struct DeviceResidencyManager {
+                                                       const std::vector<ggml_tensor*>& tensors) const { return {0, 0}; }
+     // Whether these weights are there or being loaded.
+     virtual bool all_loaded(const std::vector<ggml_tensor*>& tensors) const { return true; }
++    // Whether they are there, so that preparing them does not wait for anything.
++    virtual bool all_ready(const std::vector<ggml_tensor*>& tensors) const { return false; }
++    // Whether there is a copy of all of them in RAM, and how much room there is for more copies.
++    virtual bool all_copied(const std::vector<ggml_tensor*>& tensors) const { return false; }
++    virtual size_t room_for_copies() const { return 0; }
+     // The missing ones of these weights, grouped by the buffers they are allocated in, with their sizes.
+     virtual std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> missing_buffers(
+         const std::vector<ggml_tensor*>& tensors) const { return {}; }
 diff --git a/src/model.h b/src/model.h
 index 015cd12..78f2eb1 100644
 --- a/src/model.h
@@ -253,18 +705,21 @@ index 015cd12..78f2eb1 100644
  
  static inline bool sd_version_is_wan(SDVersion version) {
 diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
-index 3e2b69d..4b57d26 100644
+index 3e2b69d..6a6fbc4 100644
 --- a/src/model/diffusion/minimax_h3.hpp
 +++ b/src/model/diffusion/minimax_h3.hpp
-@@ -2,6 +2,7 @@
+@@ -2,8 +2,10 @@
  #define __SD_MODEL_DIFFUSION_MINIMAX_H3_HPP__
  
  #include <algorithm>
 +#include <array>
  #include <cinttypes>
  #include <cmath>
++#include <cstring>
  #include <set>
-@@ -13,6 +14,7 @@
+ #include <string>
+ #include <tuple>
+@@ -13,6 +15,7 @@
  
  #include "core/ggml_graph_cut.h"
  #include "model/diffusion/dit.hpp"
@@ -272,7 +727,7 @@ index 3e2b69d..4b57d26 100644
  #include "model/diffusion/model.hpp"
  
  namespace MiniMaxH3 {
-@@ -21,6 +23,10 @@ namespace MiniMaxH3 {
+@@ -21,6 +24,10 @@ namespace MiniMaxH3 {
      constexpr float FRAME_RESCALE        = 5.f / 3.f;
      constexpr float VISUAL_COND_TIMESTEP = 0.999f;
  
@@ -283,7 +738,7 @@ index 3e2b69d..4b57d26 100644
      struct Config {
          int64_t hidden_size              = 5376;
          int64_t num_layers               = 50;
-@@ -36,6 +42,11 @@ namespace MiniMaxH3 {
+@@ -36,6 +43,11 @@ namespace MiniMaxH3 {
          int64_t time_embed_dim           = 2688;
          int64_t rope_inv_freq_len        = 16;
          int64_t adaln_curve_grid         = 0;
@@ -295,7 +750,7 @@ index 3e2b69d..4b57d26 100644
          int patch_t                      = 1;
          int patch_h                      = 2;
          int patch_w                      = 2;
-@@ -77,6 +88,15 @@ namespace MiniMaxH3 {
+@@ -77,6 +89,15 @@ namespace MiniMaxH3 {
              }
              if (const auto* weight = find("audio_patch_proj.weight")) {
                  config.audio_latent_channels = weight->ne[0];
@@ -311,7 +766,7 @@ index 3e2b69d..4b57d26 100644
              }
              config.num_layers               = count_blocks(tensors, prefix + ".blocks.");
              config.token_refiner_num_layers = count_blocks(tensors, prefix + ".token_refiner.blocks.");
-@@ -104,6 +124,10 @@ namespace MiniMaxH3 {
+@@ -104,6 +125,10 @@ namespace MiniMaxH3 {
                      config.time_embed_dim = weight->ne[1];
                  }
              }
@@ -322,7 +777,7 @@ index 3e2b69d..4b57d26 100644
              if (const auto* inv_freq = find("rope.inv_freq")) {
                  config.rope_inv_freq_len = inv_freq->ne[0];
              }
-@@ -138,6 +162,26 @@ namespace MiniMaxH3 {
+@@ -138,6 +163,26 @@ namespace MiniMaxH3 {
          }
      };
  
@@ -349,7 +804,7 @@ index 3e2b69d..4b57d26 100644
      struct MLP : public UnaryBlock {
          MLP(int64_t hidden_size,
              int64_t ffn_hidden_size) {
-@@ -153,6 +197,25 @@ namespace MiniMaxH3 {
+@@ -153,6 +198,25 @@ namespace MiniMaxH3 {
                                                ggml_silu(ctx->ggml_ctx, uv[0]),
                                                uv[1]));
          }
@@ -375,7 +830,7 @@ index 3e2b69d..4b57d26 100644
      };
  
      static ggml_tensor* attention_layout(ggml_context* ctx, ggml_tensor* x) {
-@@ -162,13 +225,14 @@ namespace MiniMaxH3 {
+@@ -162,13 +226,14 @@ namespace MiniMaxH3 {
  
      static ggml_tensor* apply_partial_rope(ggml_context* ctx,
                                             ggml_tensor* x,
@@ -392,7 +847,7 @@ index 3e2b69d..4b57d26 100644
          if (rot_dim == x->ne[0]) {
              return rotated;
          }
-@@ -179,12 +243,14 @@ namespace MiniMaxH3 {
+@@ -179,12 +244,14 @@ namespace MiniMaxH3 {
      struct Attention : public GGMLBlock {
          int64_t heads;
          int64_t head_dim;
@@ -409,7 +864,7 @@ index 3e2b69d..4b57d26 100644
              int64_t inner      = heads * head_dim;
              blocks["qkv_proj"] = std::make_shared<Linear>(hidden_size, inner * 3, false);
              blocks["q_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
-@@ -209,8 +275,8 @@ namespace MiniMaxH3 {
+@@ -209,8 +276,8 @@ namespace MiniMaxH3 {
              q                = q_norm->forward(ctx, q);
              k                = k_norm->forward(ctx, k);
              if (pe != nullptr) {
@@ -420,7 +875,7 @@ index 3e2b69d..4b57d26 100644
              } else {
                  q = attention_layout(ctx->ggml_ctx, q);
                  k = attention_layout(ctx->ggml_ctx, k);
-@@ -227,6 +293,18 @@ namespace MiniMaxH3 {
+@@ -227,6 +294,18 @@ namespace MiniMaxH3 {
                                                1.f / 128.f);
              return out_proj->forward(ctx, out);
          }
@@ -439,7 +894,7 @@ index 3e2b69d..4b57d26 100644
      };
  
      struct TokenRefinerBlock : public GGMLBlock {
-@@ -236,7 +314,8 @@ namespace MiniMaxH3 {
+@@ -236,7 +315,8 @@ namespace MiniMaxH3 {
              blocks["attn"]  = std::make_shared<Attention>(config.hidden_size,
                                                           config.num_attention_heads,
                                                           config.attention_head_dim,
@@ -449,7 +904,7 @@ index 3e2b69d..4b57d26 100644
              blocks["mlp"]   = std::make_shared<MLP>(config.hidden_size, config.ffn_hidden_size);
          }
  
-@@ -270,6 +349,21 @@ namespace MiniMaxH3 {
+@@ -270,6 +350,21 @@ namespace MiniMaxH3 {
          }
      };
  
@@ -471,7 +926,7 @@ index 3e2b69d..4b57d26 100644
      struct AdaLayerNormModulation : public GGMLBlock {
          int64_t hidden_size;
          int expand;
-@@ -286,7 +380,7 @@ namespace MiniMaxH3 {
+@@ -286,7 +381,7 @@ namespace MiniMaxH3 {
                expand(expand),
                modalities(modalities),
                apply_silu(apply_silu) {
@@ -480,7 +935,7 @@ index 3e2b69d..4b57d26 100644
                                                          hidden_size * expand * modalities,
                                                          true,
                                                          force_f32);
-@@ -296,7 +390,7 @@ namespace MiniMaxH3 {
+@@ -296,7 +391,7 @@ namespace MiniMaxH3 {
              if (apply_silu) {
                  t_emb = ggml_silu(ctx->ggml_ctx, t_emb);
              }
@@ -489,7 +944,7 @@ index 3e2b69d..4b57d26 100644
          }
      };
  
-@@ -390,7 +484,8 @@ namespace MiniMaxH3 {
+@@ -390,7 +485,8 @@ namespace MiniMaxH3 {
              blocks["attn"]       = std::make_shared<Attention>(config.hidden_size,
                                                           config.num_attention_heads,
                                                           config.attention_head_dim,
@@ -499,7 +954,7 @@ index 3e2b69d..4b57d26 100644
              blocks["mlp"]        = std::make_shared<MLP>(config.hidden_size,
                                                    config.ffn_hidden_size);
              blocks["adaln_proj"] = std::make_shared<AdaLayerNormModulation>(config.time_embed_dim,
-@@ -401,11 +496,48 @@ namespace MiniMaxH3 {
+@@ -401,11 +497,48 @@ namespace MiniMaxH3 {
                                                                              config.uses_adaln_curves());
          }
  
@@ -549,7 +1004,7 @@ index 3e2b69d..4b57d26 100644
              auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
              auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
              auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
-@@ -448,6 +580,27 @@ namespace MiniMaxH3 {
+@@ -448,6 +581,27 @@ namespace MiniMaxH3 {
          }
      };
  
@@ -577,7 +1032,7 @@ index 3e2b69d..4b57d26 100644
      struct FinalLayer : public GGMLBlock {
          Config config;
  
-@@ -461,19 +614,21 @@ namespace MiniMaxH3 {
+@@ -461,19 +615,21 @@ namespace MiniMaxH3 {
                                                                              1,
                                                                              !config.uses_adaln_curves(),
                                                                              config.uses_adaln_curves());
@@ -603,7 +1058,7 @@ index 3e2b69d..4b57d26 100644
              auto mods      = adaln->forward(ctx, t_emb);
              auto apply     = [&](const TokenModulationSpan& segment) {
                  auto row   = modulation_row(ctx->ggml_ctx, mods, config.hidden_size, 2, 1, segment.modulation_row);
-@@ -482,8 +637,23 @@ namespace MiniMaxH3 {
+@@ -482,8 +638,23 @@ namespace MiniMaxH3 {
                                      ggml_add(ctx->ggml_ctx, value, ggml_mul(ctx->ggml_ctx, value, row[1])),
                                      row[0]);
              };
@@ -629,7 +1084,7 @@ index 3e2b69d..4b57d26 100644
          }
      };
  
-@@ -494,7 +664,9 @@ namespace MiniMaxH3 {
+@@ -494,7 +665,9 @@ namespace MiniMaxH3 {
              : config(config) {
              int64_t video_dim          = config.video_latent_channels * config.patch_t * config.patch_h * config.patch_w;
              blocks["video_patch_proj"] = std::make_shared<Linear>(video_dim, config.hidden_size, true, true);
@@ -640,7 +1095,7 @@ index 3e2b69d..4b57d26 100644
              blocks["condition_proj"]   = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
              if (!config.uses_adaln_curves()) {
                  blocks["time_embedder"] = std::make_shared<TimeEmbedder>(config.timestep_input_dim,
-@@ -589,9 +761,10 @@ namespace MiniMaxH3 {
+@@ -589,9 +762,10 @@ namespace MiniMaxH3 {
                                                        const std::vector<TokenModulationSpan>& segments,
                                                        const std::vector<SequenceSegment>& sequence_segments,
                                                        const TokenModulationSpan& video_segment,
@@ -653,7 +1108,7 @@ index 3e2b69d..4b57d26 100644
  
              std::vector<std::pair<int64_t, int64_t>> condition_video_ranges;
              ggml_tensor* video_rows = nullptr;
-@@ -637,11 +810,15 @@ namespace MiniMaxH3 {
+@@ -637,11 +811,15 @@ namespace MiniMaxH3 {
                  audio_offset += rows->ne[1];
                  audio_rows = audio_rows == nullptr ? rows : ggml_concat(ctx->ggml_ctx, audio_rows, rows, 1);
              }
@@ -674,7 +1129,7 @@ index 3e2b69d..4b57d26 100644
  
              ggml_tensor* h = nullptr;
              auto append    = [&](ggml_tensor* value) {
-@@ -682,16 +859,20 @@ namespace MiniMaxH3 {
+@@ -682,16 +860,20 @@ namespace MiniMaxH3 {
                                          curve_upper_indices,
                                          curve_fractions);
              auto pe    = build_rope(ctx, position_ids);
@@ -697,7 +1152,7 @@ index 3e2b69d..4b57d26 100644
              auto video_out   = DiT::unpatchify_3d(ctx->ggml_ctx,
                                                    output.first,
                                                    video->ne[2] / config.patch_t,
-@@ -701,6 +882,10 @@ namespace MiniMaxH3 {
+@@ -701,6 +883,10 @@ namespace MiniMaxH3 {
                                                    config.patch_h,
                                                    config.patch_w,
                                                    true);
@@ -708,7 +1163,7 @@ index 3e2b69d..4b57d26 100644
              auto audio_out   = ggml_reshape_4d(ctx->ggml_ctx,
                                                 output.second,
                                                 config.audio_latent_channels,
-@@ -708,7 +893,6 @@ namespace MiniMaxH3 {
+@@ -708,7 +894,6 @@ namespace MiniMaxH3 {
                                                 2,
                                                 audio->ne[2]);
              audio_out        = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, audio_out, 1, 2, 0, 3));
@@ -716,7 +1171,7 @@ index 3e2b69d..4b57d26 100644
              audio_out        = ggml_ext_scale(ctx->ggml_ctx, audio_out, -1.f);
              return {video_out, audio_out};
          }
-@@ -788,7 +972,7 @@ namespace MiniMaxH3 {
+@@ -788,7 +973,7 @@ namespace MiniMaxH3 {
          int64_t run_start = 0;
          int current_tag   = text_tags.empty() ? 1 : text_tags[0];
          for (int64_t i = 1; i <= text_len; ++i) {
@@ -725,7 +1180,7 @@ index 3e2b69d..4b57d26 100644
              if (i == text_len || tag != current_tag) {
                  layout.segments.push_back({run_start,
                                             i,
-@@ -914,16 +1098,14 @@ namespace MiniMaxH3 {
+@@ -914,16 +1099,14 @@ namespace MiniMaxH3 {
              }
          }
  
@@ -750,7 +1205,7 @@ index 3e2b69d..4b57d26 100644
  
          int64_t video_start = row;
          for (int64_t t = 0; t < latent_t; ++t) {
-@@ -951,6 +1133,8 @@ namespace MiniMaxH3 {
+@@ -951,11 +1134,19 @@ namespace MiniMaxH3 {
          sd::Tensor<float> video_input_cache;
          sd::Tensor<float> audio_input_cache;
          sd::Tensor<float> position_input_cache;
@@ -759,7 +1214,18 @@ index 3e2b69d..4b57d26 100644
          sd::Tensor<float> timestep_feature_input_cache;
          sd::Tensor<int32_t> curve_index_input_cache;
          sd::Tensor<int32_t> curve_upper_index_input_cache;
-@@ -1027,15 +1211,16 @@ namespace MiniMaxH3 {
+         sd::Tensor<float> curve_fraction_input_cache;
+ 
++        struct RefinedContext {
++            sd::Tensor<float> context;
++            sd::Tensor<float> refined;
++        };
++        std::vector<RefinedContext> refined_contexts;  // the latest ones, for the prompt and the negative prompt
++
+         MiniMaxH3Runner(ggml_backend_t backend,
+                         const String2TensorStorage& tensors,
+                         const std::string& prefix                           = "model.diffusion_model",
+@@ -1027,15 +1218,16 @@ namespace MiniMaxH3 {
                                   const std::vector<MiniMaxH3ReferenceBlock>& reference_blocks,
                                   int audio_length,
                                   float video_shift,
@@ -779,7 +1245,7 @@ index 3e2b69d..4b57d26 100644
              auto context       = make_input(context_tensor);
              std::vector<ggml_tensor*> condition_inputs;
              condition_inputs.reserve(condition_videos.size());
-@@ -1055,7 +1240,7 @@ namespace MiniMaxH3 {
+@@ -1055,7 +1247,7 @@ namespace MiniMaxH3 {
              float t_a         = 1.f - sigma_a;
              // The sampler carries c_a = (sigma_v / sigma_a) * x_a so the packed
              // latent follows one sigma schedule. Restore x_a for the H3 network.
@@ -788,7 +1254,7 @@ index 3e2b69d..4b57d26 100644
              auto layout = build_layout(context_tensor.shape()[1],
                                         video_input_cache.shape()[2],
                                         video_input_cache.shape()[1],
-@@ -1074,6 +1259,24 @@ namespace MiniMaxH3 {
+@@ -1074,6 +1266,24 @@ namespace MiniMaxH3 {
                  layout.positions);
              auto positions = make_input(position_input_cache);
  
@@ -813,7 +1279,7 @@ index 3e2b69d..4b57d26 100644
              ggml_tensor* timestep_features   = nullptr;
              ggml_tensor* curve_indices       = nullptr;
              ggml_tensor* curve_upper_indices = nullptr;
-@@ -1113,6 +1316,19 @@ namespace MiniMaxH3 {
+@@ -1113,6 +1323,19 @@ namespace MiniMaxH3 {
                  timestep_features = make_input(timestep_feature_input_cache);
              }
  
@@ -833,7 +1299,7 @@ index 3e2b69d..4b57d26 100644
              auto runner_ctx = get_context();
              auto output     = model.forward(&runner_ctx,
                                              video,
-@@ -1128,14 +1344,18 @@ namespace MiniMaxH3 {
+@@ -1128,22 +1351,69 @@ namespace MiniMaxH3 {
                                              layout.segments,
                                              layout.sequence_segments,
                                              layout.video_segment,
@@ -859,7 +1325,67 @@ index 3e2b69d..4b57d26 100644
              auto graph    = new_graph_custom(H3_GRAPH_SIZE);
              ggml_build_forward_expand(graph, merged);
              return graph;
-@@ -1166,7 +1386,8 @@ namespace MiniMaxH3 {
+         }
+ 
++        // The refiner sees only the text, so its result is the same in every step. Its weights are not needed after
++        // that: they are as large as two blocks, which now stay on the device instead. Null if it failed.
++        const sd::Tensor<float>* refine_once(int n_threads, const sd::Tensor<float>& context) {
++            if (weight_adapter != nullptr || context.shape()[0] != config.text_dim || config.text_dim == config.hidden_size ||
++                !sd_fast_kernel_enabled("LOCALDREAM_FAST_STREAM")) {
++                return &context;
++            }
++            for (const auto& entry : refined_contexts) {
++                if (entry.context.shape() == context.shape() &&
++                    std::memcmp(entry.context.data(), context.data(), static_cast<size_t>(context.numel()) * sizeof(float)) == 0) {
++                    return &entry.refined;
++                }
++            }
++            auto get_graph = [&]() {
++                auto runner_ctx = get_context();
++                auto graph      = new_graph_custom(H3_GRAPH_SIZE);
++                ggml_build_forward_expand(graph, model.refine_context(&runner_ctx, make_input(context)));
++                return graph;
++            };
++            auto refined = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 2);
++            std::map<std::string, ggml_tensor*> tensors;
++            model.get_param_tensors(tensors);
++            std::vector<ggml_tensor*> used;
++            for (const auto& [name, tensor] : tensors) {
++                if (starts_with(name, "token_refiner.") || starts_with(name, "condition_proj.")) {
++                    used.push_back(tensor);
++                }
++            }
++            evict_compute_backend_param_tensors(used);
++            if (refined.empty()) {
++                return nullptr;
++            }
++            if (refined_contexts.size() >= 2) {
++                refined_contexts.erase(refined_contexts.begin());
++            }
++            refined_contexts.push_back({context, std::move(refined)});
++            return &refined_contexts.back().refined;
++        }
++
+         sd::Tensor<float> compute(int n_threads,
+                                   const DiffusionParams& params) override {
+             GGML_ASSERT(params.x != nullptr && params.timesteps != nullptr && params.context != nullptr);
++            const auto* context = refine_once(n_threads, *params.context);
++            if (context == nullptr) {
++                return {};
++            }
+             const auto* extra = diffusion_extra_as<MiniMaxH3DiffusionExtra>(params);
+             static const std::vector<sd::Tensor<float>> empty_conditions;
+             static const std::vector<MiniMaxH3ReferenceBlock> empty_reference_blocks;
+@@ -1158,7 +1428,7 @@ namespace MiniMaxH3 {
+             auto get_graph = [&]() {
+                 return build_graph(*params.x,
+                                    *params.timesteps,
+-                                   *params.context,
++                                   *context,
+                                    conditions,
+                                    audio_conditions,
+                                    extra->text_token_tags == nullptr ? empty_int : *extra->text_token_tags,
+@@ -1166,7 +1436,8 @@ namespace MiniMaxH3 {
                                     reference_blocks,
                                     extra->audio_length,
                                     extra->video_sigma_shift,
@@ -1319,10 +1845,10 @@ index 0000000..4c20839
 +
 +#endif  // __SD_MODEL_TE_CLIPPROJ_CONNECTOR_HPP__
 diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
-index ec65fa3..bc217b8 100644
+index ec65fa3..4cf3e86 100644
 --- a/src/model/vae/minimax_h3_vae.hpp
 +++ b/src/model/vae/minimax_h3_vae.hpp
-@@ -18,6 +18,32 @@ namespace MiniMaxH3VAE {
+@@ -18,20 +18,69 @@ namespace MiniMaxH3VAE {
  
      constexpr int H3_VIDEO_VAE_GRAPH_SIZE = 262144;
  
@@ -1354,8 +1880,215 @@ index ec65fa3..bc217b8 100644
 +
      struct CausalConv3d : public Conv3d {
          std::tuple<int, int, int> temporal_padding;
++        bool single_frames;  // true for the image VAE, which never gets more
  
-@@ -244,24 +270,57 @@ namespace MiniMaxH3VAE {
+         CausalConv3d(int64_t in_channels,
+                      int64_t out_channels,
+                      std::tuple<int, int, int> kernel_size,
+                      std::tuple<int, int, int> stride  = {1, 1, 1},
+-                     std::tuple<int, int, int> padding = {0, 0, 0})
++                     std::tuple<int, int, int> padding = {0, 0, 0},
++                     bool single_frames                = false)
+             : Conv3d(in_channels,
+                      out_channels,
+                      kernel_size,
+                      stride,
+                      {0, 0, 0}),
+-              temporal_padding(padding) {}
++              temporal_padding(padding),
++              single_frames(single_frames) {}
++
++        // For one frame, all before it are zeros: a 2D convolution with the last slice of the kernel, which the Hexagon
++        // backend has, with the mirrored border as a part of it. `x` comes without border. Null if the backend cannot do it.
++        ggml_tensor* forward_image(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            const int size   = std::get<0>(kernel_size);
++            const int step   = std::get<2>(stride);
++            const int border = std::get<2>(temporal_padding);
++            if (ctx->backend == nullptr || ctx->weight_adapter || x->ne[2] != 1 || x->ne[3] != in_channels || (size != 1 && size != 3) ||
++                2 * std::get<0>(temporal_padding) != size - 1 || std::get<1>(kernel_size) != size || std::get<2>(kernel_size) != size ||
++                std::get<1>(stride) != step || step > (size == 3 ? 2 : 1) || x->ne[0] % step != 0 || x->ne[1] % step != 0 ||
++                border != (step == 1 ? size / 2 : 0) || std::get<1>(temporal_padding) != border || !sd_fast_kernel_enabled("LOCALDREAM_FAST_VAE")) {
++                return nullptr;
++            }
++            auto w   = params["weight"];
++            auto b   = bias ? params["bias"] : nullptr;
++            auto out = size == 3 ? ggml_conv_3d_causal_reflect(ctx->ggml_ctx, w, x, b, static_cast<int>(in_channels), step)
++                                 : ggml_conv_3d_causal(ctx->ggml_ctx, w, x, b, static_cast<int>(in_channels), 1, 1, 0, 0, 1, 1);
++            ggml_conv_3d_causal_set_single_frame_only(out, single_frames);
++            return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
++        }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+             auto reflect_pad = [&](ggml_tensor* value, int dim, int amount) {
+@@ -49,6 +98,11 @@ namespace MiniMaxH3VAE {
+                 return value;
+             };
+ 
++            if (std::get<2>(stride) == 1) {  // else `x` has its border already
++                if (auto out = forward_image(ctx, x)) {
++                    return out;
++                }
++            }
+             x                = reflect_pad(x, 0, std::get<2>(temporal_padding));
+             x                = reflect_pad(x, 1, std::get<1>(temporal_padding));
+             int temporal_pad = std::get<0>(temporal_padding) * 2;
+@@ -97,6 +151,14 @@ namespace MiniMaxH3VAE {
+             }
+             return result;
+         }
++
++        ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            if (x->ne[2] != 1 || x->ne[3] != num_channels || !ggml_is_contiguous(x) || !sd_fast_kernel_enabled("LOCALDREAM_FAST_VAE")) {
++                return ggml_silu(ctx->ggml_ctx, forward(ctx, x));
++            }
++            auto out = GroupNorm::forward_silu(ctx, ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], num_channels, 1));
++            return ggml_reshape_4d(ctx->ggml_ctx, out, x->ne[0], x->ne[1], 1, num_channels);
++        }
+     };
+ 
+     struct Downsample3D : public GGMLBlock {
+@@ -105,24 +167,30 @@ namespace MiniMaxH3VAE {
+         Downsample3D(int64_t in_channels,
+                      int64_t out_channels,
+                      int temporal_stride,
+-                     int spatial_stride)
++                     int spatial_stride,
++                     bool single_frames)
+             : spatial_stride(spatial_stride) {
+             blocks["conv"] = std::make_shared<CausalConv3d>(in_channels,
+                                                             out_channels,
+                                                             std::tuple{3, 3, 3},
+                                                             std::tuple{temporal_stride, spatial_stride, spatial_stride},
+-                                                            std::tuple{1, 0, 0});
++                                                            std::tuple{1, 0, 0},
++                                                            single_frames);
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto conv = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv"]);
+             if (spatial_stride == 2) {
+                 GGML_ASSERT(x->ne[0] > 1 && x->ne[1] > 1);
++                if (auto out = conv->forward_image(ctx, x)) {
++                    return out;
++                }
+                 auto right  = ggml_ext_slice(ctx->ggml_ctx, x, 0, x->ne[0] - 2, x->ne[0] - 1);
+                 x           = ggml_concat(ctx->ggml_ctx, x, right, 0);
+                 auto bottom = ggml_ext_slice(ctx->ggml_ctx, x, 1, x->ne[1] - 2, x->ne[1] - 1);
+                 x           = ggml_concat(ctx->ggml_ctx, x, bottom, 1);
+             }
+-            return std::dynamic_pointer_cast<CausalConv3d>(blocks["conv"])->forward(ctx, x);
++            return conv->forward(ctx, x);
+         }
+     };
+ 
+@@ -131,7 +199,8 @@ namespace MiniMaxH3VAE {
+         int64_t out_channels;
+ 
+         ResnetBlock3D(int64_t in_channels,
+-                      int64_t out_channels)
++                      int64_t out_channels,
++                      bool single_frames)
+             : in_channels(in_channels), out_channels(out_channels) {
+             blocks["norm1"] = std::make_shared<TemporalGroupNorm>(in_channels);
+             blocks["norm2"] = std::make_shared<TemporalGroupNorm>(out_channels);
+@@ -139,12 +208,14 @@ namespace MiniMaxH3VAE {
+                                                              out_channels,
+                                                              std::tuple{3, 3, 3},
+                                                              std::tuple{1, 1, 1},
+-                                                             std::tuple{1, 1, 1});
++                                                             std::tuple{1, 1, 1},
++                                                             single_frames);
+             blocks["conv2"] = std::make_shared<CausalConv3d>(out_channels,
+                                                              out_channels,
+                                                              std::tuple{3, 3, 3},
+                                                              std::tuple{1, 1, 1},
+-                                                             std::tuple{1, 1, 1});
++                                                             std::tuple{1, 1, 1},
++                                                             single_frames);
+             if (in_channels != out_channels) {
+                 blocks["nin_shortcut"] = std::make_shared<CausalConv3d>(in_channels,
+                                                                         out_channels,
+@@ -157,8 +228,8 @@ namespace MiniMaxH3VAE {
+             auto norm2 = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm2"]);
+             auto conv1 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv1"]);
+             auto conv2 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv2"]);
+-            auto h     = conv1->forward(ctx, ggml_silu(ctx->ggml_ctx, norm1->forward(ctx, x)));
+-            h          = conv2->forward(ctx, ggml_silu(ctx->ggml_ctx, norm2->forward(ctx, h)));
++            auto h     = conv1->forward(ctx, norm1->forward_silu(ctx, x));
++            h          = conv2->forward(ctx, norm2->forward_silu(ctx, h));
+             if (in_channels != out_channels) {
+                 x = std::dynamic_pointer_cast<CausalConv3d>(blocks["nin_shortcut"])->forward(ctx, x);
+             }
+@@ -172,27 +243,30 @@ namespace MiniMaxH3VAE {
+         static constexpr std::array<int, levels> spatial_down  = {2, 2, 2, 2, 1, 1};
+         static constexpr std::array<int, levels> temporal_down = {1, 2, 2, 1, 1, 1};
+ 
+-        Encoder() {
++        explicit Encoder(bool single_frames) {
+             constexpr int ch  = 128;
+             blocks["conv_in"] = std::make_shared<CausalConv3d>(3,
+                                                                ch,
+                                                                std::tuple{3, 3, 3},
+                                                                std::tuple{1, 1, 1},
+-                                                               std::tuple{1, 1, 1});
++                                                               std::tuple{1, 1, 1},
++                                                               single_frames);
+             int64_t previous  = ch;
+             for (int level = 0; level < levels; ++level) {
+                 int64_t current = ch * multipliers[level];
+                 for (int block = 0; block < 2; ++block) {
+                     blocks["down." + std::to_string(level) + ".block." + std::to_string(block)] =
+                         std::make_shared<ResnetBlock3D>(block == 0 ? previous : current,
+-                                                        current);
++                                                        current,
++                                                        single_frames);
+                 }
+                 if (spatial_down[level] * temporal_down[level] > 1) {
+                     blocks["down." + std::to_string(level) + ".downsample"] =
+                         std::make_shared<Downsample3D>(current,
+                                                        current,
+                                                        temporal_down[level],
+-                                                       spatial_down[level]);
++                                                       spatial_down[level],
++                                                       single_frames);
+                 }
+                 previous = current;
+             }
+@@ -201,7 +275,8 @@ namespace MiniMaxH3VAE {
+                                                                 48,
+                                                                 std::tuple{3, 3, 3},
+                                                                 std::tuple{1, 1, 1},
+-                                                                std::tuple{1, 1, 1});
++                                                                std::tuple{1, 1, 1},
++                                                                single_frames);
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+@@ -219,10 +294,22 @@ namespace MiniMaxH3VAE {
+             }
+             auto norm = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm_out"]);
+             auto conv = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv_out"]);
+-            return conv->forward(ctx, ggml_silu(ctx->ggml_ctx, norm->forward(ctx, x)));
++            return conv->forward(ctx, norm->forward_silu(ctx, x));
+         }
+     };
+ 
++    // One tensor out of parts with the same number of columns, joined in pairs so that no row is copied more often than needed.
++    static ggml_tensor* join_rows(ggml_context* ctx, std::vector<ggml_tensor*> parts) {
++        while (parts.size() > 1) {
++            std::vector<ggml_tensor*> joined;
++            for (size_t i = 0; i < parts.size(); i += 2) {
++                joined.push_back(i + 1 < parts.size() ? ggml_concat(ctx, parts[i], parts[i + 1], 1) : parts[i]);
++            }
++            parts = std::move(joined);
++        }
++        return parts.front();
++    }
++
+     static ggml_tensor* attention_layout(ggml_context* ctx, ggml_tensor* x) {
+         x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+         return ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1], x->ne[2] * x->ne[3]);
+@@ -244,24 +331,76 @@ namespace MiniMaxH3VAE {
          return ggml_concat(ctx, rotated, tail, 0);
      }
  
@@ -1389,16 +2122,40 @@ index ec65fa3..bc217b8 100644
 +            return ggml_backend_supports_op(ctx->backend, x) ? x : nullptr;
 +        }
 +
++        // `tiles` sequences of the same length follow each other in `x`. They only have the products in common.
          ggml_tensor* forward(GGMLRunnerContext* ctx,
                               ggml_tensor* x,
 -                             ggml_tensor* pe) {
+-            auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
+-            auto to_out         = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
+-            auto qkv_projection = to_qkv->forward(ctx, x);
+-            int64_t sequence    = x->ne[1];
+-            int64_t batch_size  = x->ne[2] * x->ne[3];
 +                             ggml_tensor* pe,
-+                             const FusedRope& fused) {
-             auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
-             auto to_out         = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
-             auto qkv_projection = to_qkv->forward(ctx, x);
-             int64_t sequence    = x->ne[1];
-             int64_t batch_size  = x->ne[2] * x->ne[3];
++                             const FusedRope& fused,
++                             int tiles) {
++            auto to_qkv = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
++            auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
++            auto qkv    = to_qkv->forward(ctx, x);
++            if (tiles == 1) {
++                return to_out->forward(ctx, attend(ctx, qkv, pe, fused));
++            }
++            GGML_ASSERT(qkv->ne[1] % tiles == 0 && qkv->ne[2] * qkv->ne[3] == 1);
++            const int64_t sequence = qkv->ne[1] / tiles;
++            std::vector<ggml_tensor*> parts;
++            for (int i = 0; i < tiles; ++i) {
++                auto part = attend(ctx, ggml_view_3d(ctx->ggml_ctx, qkv, qkv->ne[0], sequence, 1, qkv->nb[1], qkv->nb[1] * sequence, i * sequence * qkv->nb[1]), pe, fused);
++                parts.push_back(ggml_reshape_2d(ctx->ggml_ctx, part, dim, sequence));
++            }
++            return to_out->forward(ctx, join_rows(ctx->ggml_ctx, parts));
++        }
++
++        ggml_tensor* attend(GGMLRunnerContext* ctx,
++                            ggml_tensor* qkv_projection,
++                            ggml_tensor* pe,
++                            const FusedRope& fused) {
++            int64_t sequence   = qkv_projection->ne[1];
++            int64_t batch_size = qkv_projection->ne[2] * qkv_projection->ne[3];
 +            if (fused.theta != nullptr && batch_size == 1 && ctx->flash_attn_enabled) {
 +                auto qkv = ggml_reshape_3d(ctx->ggml_ctx, qkv_projection, 3 * head_dim, num_head, sequence);
 +                auto q   = normalize_and_rotate(ctx, qkv, 0, fused);
@@ -1410,14 +2167,20 @@ index ec65fa3..bc217b8 100644
 +                    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
 +                    ggml_flash_attn_ext_set_fast(out, true);
 +                    if (ggml_backend_supports_op(ctx->backend, out)) {
-+                        return to_out->forward(ctx, ggml_reshape_3d(ctx->ggml_ctx, out, dim, sequence, 1));
++                        return ggml_reshape_3d(ctx->ggml_ctx, out, dim, sequence, 1);
 +                    }
 +                }
 +            }
              qkv_projection      = ggml_reshape_4d(ctx->ggml_ctx,
                                                    qkv_projection,
                                                    3 * head_dim,
-@@ -305,18 +364,22 @@ namespace MiniMaxH3VAE {
+@@ -300,23 +439,27 @@ namespace MiniMaxH3VAE {
+                                                          nullptr,
+                                                          true,
+                                                          ctx->flash_attn_enabled);
+-            return to_out->forward(ctx, out);
++            return out;
+         }
      };
  
      struct DecoderFeedForward : public GGMLBlock {
@@ -1449,7 +2212,7 @@ index ec65fa3..bc217b8 100644
              return w2->forward(ctx,
                                 ggml_mul(ctx->ggml_ctx,
                                          ggml_silu(ctx->ggml_ctx, gate[0]),
-@@ -325,13 +388,14 @@ namespace MiniMaxH3VAE {
+@@ -325,13 +468,14 @@ namespace MiniMaxH3VAE {
      };
  
      struct DecoderBlock : public GGMLBlock {
@@ -1468,26 +2231,27 @@ index ec65fa3..bc217b8 100644
          }
  
          void init_params(ggml_context* ctx,
-@@ -345,7 +409,8 @@ namespace MiniMaxH3VAE {
+@@ -345,7 +489,9 @@ namespace MiniMaxH3VAE {
  
          ggml_tensor* forward(GGMLRunnerContext* ctx,
                               ggml_tensor* x,
 -                             ggml_tensor* pe) {
 +                             ggml_tensor* pe,
-+                             const FusedRope& fused) {
++                             const FusedRope& fused,
++                             int tiles) {
              auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
              auto attn  = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
              auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
-@@ -353,7 +418,7 @@ namespace MiniMaxH3VAE {
+@@ -353,7 +499,7 @@ namespace MiniMaxH3VAE {
              x          = ggml_add(ctx->ggml_ctx,
                                    x,
                                    ggml_mul(ctx->ggml_ctx,
 -                                           attn->forward(ctx, norm1->forward(ctx, x), pe),
-+                                           attn->forward(ctx, norm1->forward(ctx, x), pe, fused),
++                                           attn->forward(ctx, norm1->forward(ctx, x), pe, fused, tiles),
                                             params["scale1"]));
              return ggml_add(ctx->ggml_ctx,
                              x,
-@@ -364,17 +429,18 @@ namespace MiniMaxH3VAE {
+@@ -364,17 +510,18 @@ namespace MiniMaxH3VAE {
      };
  
      struct Decoder : public GGMLBlock {
@@ -1511,38 +2275,77 @@ index ec65fa3..bc217b8 100644
              }
              blocks["norm_out"] = std::make_shared<LayerNorm>(dim, 1e-5f, true, true);
              blocks["proj_out"] = std::make_shared<Linear>(dim,
-@@ -397,7 +463,8 @@ namespace MiniMaxH3VAE {
+@@ -395,9 +542,12 @@ namespace MiniMaxH3VAE {
+             params["mask_token"]      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+         }
  
++        // `z` can have several tiles below each other. Each gets the registers of its own.
          ggml_tensor* forward(GGMLRunnerContext* ctx,
                               ggml_tensor* z,
 -                             ggml_tensor* pe) {
 +                             ggml_tensor* pe,
-+                             const FusedRope& fused) {
++                             const FusedRope& fused,
++                             int tiles) {
              int64_t width      = z->ne[0];
              int64_t height     = z->ne[1];
              int64_t num_frames = z->ne[2];
-@@ -423,7 +490,7 @@ namespace MiniMaxH3VAE {
+@@ -414,16 +564,23 @@ namespace MiniMaxH3VAE {
+             auto x_embedder     = std::dynamic_pointer_cast<Linear>(blocks["x_embedder"]);
+             auto h              = x_embedder->forward(ctx, z);
+             int64_t num_patches = h->ne[1];
+-            h                   = ggml_concat(ctx->ggml_ctx, h, params["register_tokens"], 1);
+-            auto zero           = ggml_ext_scale(ctx->ggml_ctx,
+-                                                 ggml_ext_slice(ctx->ggml_ctx, h, 1, 0, 1),
+-                                                 0.f);
+-            h                   = ggml_concat(ctx->ggml_ctx, h, zero, 1);
++            const int64_t rows  = num_patches / tiles;
++            std::vector<ggml_tensor*> parts;
++            for (int i = 0; i < tiles; ++i) {
++                auto part = tiles == 1 ? h : ggml_ext_slice(ctx->ggml_ctx, h, 1, i * rows, (i + 1) * rows);
++                part      = ggml_concat(ctx->ggml_ctx, part, params["register_tokens"], 1);
++                auto zero = ggml_ext_scale(ctx->ggml_ctx,
++                                           ggml_ext_slice(ctx->ggml_ctx, part, 1, 0, 1),
++                                           0.f);
++                parts.push_back(ggml_concat(ctx->ggml_ctx, part, zero, 1));
++            }
++            h                         = join_rows(ctx->ggml_ctx, parts);
++            const int64_t rows_of_all = h->ne[1] / tiles;
+ 
              for (int i = 0; i < num_layers; ++i) {
                  auto block = std::dynamic_pointer_cast<DecoderBlock>(
                      blocks["transformer_blocks." + std::to_string(i)]);
 -                h = block->forward(ctx, h, pe);
-+                h = block->forward(ctx, h, pe, fused);
++                h = block->forward(ctx, h, pe, fused, tiles);
                  sd::ggml_graph_cut::mark_graph_cut(h,
                                                     "minimax_h3_vae.decoder.blocks." + std::to_string(i),
                                                     "hidden_states");
-@@ -446,7 +513,10 @@ namespace MiniMaxH3VAE {
+@@ -432,7 +589,11 @@ namespace MiniMaxH3VAE {
+             auto norm_out = std::dynamic_pointer_cast<LayerNorm>(blocks["norm_out"]);
+             auto proj_out = std::dynamic_pointer_cast<Linear>(blocks["proj_out"]);
+             h             = proj_out->forward(ctx, norm_out->forward(ctx, h));
+-            h             = ggml_ext_slice(ctx->ggml_ctx, h, 1, 0, num_patches);
++            parts.clear();
++            for (int i = 0; i < tiles; ++i) {
++                parts.push_back(ggml_ext_slice(ctx->ggml_ctx, h, 1, i * rows_of_all, i * rows_of_all + rows));
++            }
++            h = join_rows(ctx->ggml_ctx, parts);
+             return DiT::unpatchify_3d(ctx->ggml_ctx,
+                                       h,
+                                       num_frames,
+@@ -446,15 +607,21 @@ namespace MiniMaxH3VAE {
      };
  
      struct MiniMaxH3VideoVAE : public GGMLBlock {
 -        MiniMaxH3VideoVAE() {
+-            blocks["encoder"]         = std::make_shared<Encoder>();
 +        bool vit_decoder_2d;
 +
 +        explicit MiniMaxH3VideoVAE(const MiniMaxH3VAEConfig& config)
 +            : vit_decoder_2d(config.vit_decoder_2d) {
-             blocks["encoder"]         = std::make_shared<Encoder>();
++            blocks["encoder"]         = std::make_shared<Encoder>(vit_decoder_2d);
              blocks["quant_conv"]      = std::make_shared<Conv3d>(48,
                                                              48,
-@@ -454,7 +524,10 @@ namespace MiniMaxH3VAE {
+                                                             std::tuple{1, 1, 1});
              blocks["post_quant_conv"] = std::make_shared<Conv3d>(24,
                                                                   24,
                                                                   std::tuple{1, 1, 1});
@@ -1554,14 +2357,16 @@ index ec65fa3..bc217b8 100644
          }
  
          ggml_tensor* encode(GGMLRunnerContext* ctx,
-@@ -473,11 +546,20 @@ namespace MiniMaxH3VAE {
+@@ -473,11 +640,21 @@ namespace MiniMaxH3VAE {
          ggml_tensor* decode(GGMLRunnerContext* ctx,
                              ggml_tensor* latent,
                              ggml_tensor* pe,
 +                            const FusedRope& fused,
                              ggml_tensor* pixel_mean,
-                             ggml_tensor* pixel_std) {
+-                            ggml_tensor* pixel_std) {
 -            auto post_quant = std::dynamic_pointer_cast<Conv3d>(blocks["post_quant_conv"]);
++                            ggml_tensor* pixel_std,
++                            int tiles) {
 +            auto post_quant = std::dynamic_pointer_cast<UnaryBlock>(blocks["post_quant_conv"]);
              auto decoder    = std::dynamic_pointer_cast<Decoder>(blocks["decoder"]);
 -            auto pixels     = decoder->forward(ctx, post_quant->forward(ctx, latent), pe);
@@ -1573,11 +2378,11 @@ index ec65fa3..bc217b8 100644
 +            if (vit_decoder_2d) {
 +                latent = ggml_reshape_4d(ctx->ggml_ctx, latent, latent->ne[0], latent->ne[1], 1, latent->ne[2] * latent->ne[3]);
 +            }
-+            auto pixels     = decoder->forward(ctx, latent, pe, fused);
++            auto pixels     = decoder->forward(ctx, latent, pe, fused, tiles);
              pixels          = ggml_add(ctx->ggml_ctx,
                                         ggml_mul(ctx->ggml_ctx, pixels, pixel_std),
                                         pixel_mean);
-@@ -486,18 +568,23 @@ namespace MiniMaxH3VAE {
+@@ -486,18 +663,23 @@ namespace MiniMaxH3VAE {
      };
  
      struct MiniMaxH3VideoVAERunner : public VAE {
@@ -1601,7 +2406,7 @@ index ec65fa3..bc217b8 100644
                pixel_mean({1, 1, 1, 3}, {0.485f, 0.456f, 0.406f}),
                pixel_std({1, 1, 1, 3}, {0.229f, 0.224f, 0.225f}),
                latents_mean({1, 1, 1, 24},
-@@ -519,7 +606,7 @@ namespace MiniMaxH3VAE {
+@@ -519,7 +701,7 @@ namespace MiniMaxH3VAE {
          }
  
          std::string get_desc() override {
@@ -1610,7 +2415,7 @@ index ec65fa3..bc217b8 100644
          }
  
          int get_encoder_output_channels(int input_channels) override {
-@@ -747,20 +834,20 @@ namespace MiniMaxH3VAE {
+@@ -747,32 +929,92 @@ namespace MiniMaxH3VAE {
                      float ph = (2.f * ((h + 0.5f) / height) - 1.f) * two_pi;
                      for (int64_t w = 0; w < width; ++w) {
                          float pw = (2.f * ((w + 0.5f) / width) - 1.f) * two_pi;
@@ -1635,9 +2440,58 @@ index ec65fa3..bc217b8 100644
                                        static_cast<int64_t>(ids.size())},
                                       std::move(values));
          }
-@@ -773,6 +860,23 @@ namespace MiniMaxH3VAE {
+ 
++        // On the Hexagon a product with four times the rows takes about twice as long, and each graph costs some time too.
++        int decode_tiles_at_once() const override {
++            static const char* value = std::getenv("LOCALDREAM_VAE_TILES");
++            return config.vit_decoder_2d && !sd_backend_is_cpu(runtime_backend) && sd_fast_kernel_enabled("LOCALDREAM_FAST_VAE") ? (value ? std::atoi(value) : 4) : 1;
++        }
++
++        std::vector<sd::Tensor<float>> _compute_decode_tiles(const int n_threads, const std::vector<sd::Tensor<float>>& tiles) override {
++            const int64_t count = static_cast<int64_t>(tiles.size());
++            auto shape          = ensure_video_shape(tiles.front()).shape();
++            GGML_ASSERT(shape[2] == 1 && shape[4] == 1);
++            const int64_t width = shape[0], height = shape[1], channels = shape[3];
++            sd::Tensor<float> below({width, height * count, 1, channels, 1});
++            for (int64_t c = 0; c < channels; ++c) {
++                for (int64_t i = 0; i < count; ++i) {
++                    std::copy_n(tiles[i].data() + c * width * height, width * height, below.data() + (c * count + i) * width * height);
++                }
++            }
++            auto pixels = compute_tiles(n_threads, below, true, static_cast<int>(count));
++            if (pixels.empty()) {
++                return {};
++            }
++            shape                 = pixels.shape();
++            const int64_t plane   = shape[0] * shape[1] / count;
++            const int64_t outputs = pixels.numel() / (plane * count);
++            shape[1] /= count;
++            std::vector<sd::Tensor<float>> result;
++            for (int64_t i = 0; i < count; ++i) {
++                sd::Tensor<float> tile(shape);
++                for (int64_t c = 0; c < outputs; ++c) {
++                    std::copy_n(pixels.data() + (c * count + i) * plane, plane, tile.data() + c * plane);
++                }
++                result.push_back(std::move(tile));
++            }
++            return result;
++        }
++
+         sd::Tensor<float> _compute(const int n_threads,
+                                    const sd::Tensor<float>& z,
+                                    bool decode_graph) override {
++            return compute_tiles(n_threads, z, decode_graph, 1);
++        }
++
++        sd::Tensor<float> compute_tiles(const int n_threads,
++                                        const sd::Tensor<float>& z,
++                                        bool decode_graph,
++                                        int tiles) {
+             auto input = ensure_video_shape(z);
+             if (decode_graph) {
                  rope_cache = build_rope(input.shape()[0],
-                                         input.shape()[1],
+-                                        input.shape()[1],
++                                        input.shape()[1] / tiles,
                                          input.shape()[2]);
 +                // The same matrices for the pairs that are rotated, the identity for the rest of the head.
 +                constexpr int64_t pairs = DecoderAttention::head_dim / 2;
@@ -1659,7 +2513,7 @@ index ec65fa3..bc217b8 100644
              }
              auto get_graph = [&]() -> ggml_cgraph* {
                  auto value       = make_input(input);
-@@ -782,7 +886,11 @@ namespace MiniMaxH3VAE {
+@@ -782,7 +1024,11 @@ namespace MiniMaxH3VAE {
                  ggml_tensor* out = nullptr;
                  if (decode_graph) {
                      auto pe = make_input(rope_cache);
@@ -1668,10 +2522,57 @@ index ec65fa3..bc217b8 100644
 +                    if (!theta_cache.empty() && runner_ctx.backend != nullptr) {
 +                        fused = {make_input(theta_cache), make_input(ones_cache)};
 +                    }
-+                    out = model.decode(&runner_ctx, value, pe, fused, mean, std);
++                    out = model.decode(&runner_ctx, value, pe, fused, mean, std, tiles);
                  } else {
                      out = model.encode(&runner_ctx, value, mean, std);
                  }
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index 15e083b..6755827 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -97,6 +97,14 @@ protected:
+         return _compute_temporal_tiled(n_threads, input, direction, config);
+     }
+ 
++    // How many tiles _compute_decode_tiles() takes in one graph.
++    virtual int decode_tiles_at_once() const { return 1; }
++    virtual std::vector<sd::Tensor<float>> _compute_decode_tiles(const int n_threads, const std::vector<sd::Tensor<float>>& tiles) {
++        SD_UNUSED(n_threads);
++        SD_UNUSED(tiles);
++        return {};
++    }
++
+     static inline void scale_tensor_to_minus1_1(sd::Tensor<float>* tensor) {
+         GGML_ASSERT(tensor != nullptr);
+         for (int64_t i = 0; i < tensor->numel(); ++i) {
+@@ -138,6 +146,18 @@ protected:
+             }
+             return output_tile;
+         };
++        const int tiles_at_once = decode_graph && !(tiling_params.temporal_tiling && input.dim() == 5 && input.shape()[2] > 1) ? decode_tiles_at_once() : 1;
++        if (tiles_at_once > 1) {
++            auto on_tiles = [&](const std::vector<sd::Tensor<float>>& input_tiles) {
++                auto output_tiles = _compute_decode_tiles(n_threads, input_tiles);
++                if (output_tiles.empty()) {
++                    LOG_ERROR("%s", error_message);
++                }
++                return output_tiles;
++            };
++            return ::process_tiles_2d(input, output_width, output_height, scale, p_tile_size_x, p_tile_size_y, tile_overlap_factor,
++                                      circular_x, circular_y, TilesProcessCallback(on_tiles), tiles_at_once, silent);
++        }
+         return ::process_tiles_2d(input,
+                                   output_width,
+                                   output_height,
+@@ -147,7 +167,7 @@ protected:
+                                   tile_overlap_factor,
+                                   circular_x,
+                                   circular_y,
+-                                  on_processing,
++                                  TileProcessCallback(on_processing),
+                                   silent);
+     }
+ 
 diff --git a/src/model_io/row_order.h b/src/model_io/row_order.h
 new file mode 100644
 index 0000000..005c07c
@@ -1726,22 +2627,775 @@ index 0000000..005c07c
 +}  // namespace sd::row_order
 +
 +#endif  // __SD_MODEL_IO_ROW_ORDER_H__
+diff --git a/src/model_io/safetensors_io.cpp b/src/model_io/safetensors_io.cpp
+index 1e14f4d..f637fcd 100644
+--- a/src/model_io/safetensors_io.cpp
++++ b/src/model_io/safetensors_io.cpp
+@@ -14,6 +14,7 @@
+ #include "binary_io.h"
+ #include "core/util.h"
+ #include "json.hpp"
++#include "safetensors_packing.h"
+ 
+ namespace fs = std::filesystem;
+ 
+@@ -257,6 +258,20 @@ bool read_safetensors_file(const std::string& file_path,
+         comfy_quant_configs.insert_or_assign(module_name, std::move(config));
+     }
+ 
++    sd::PackingIndex packing;
++    if (const auto index = header_.find(sd::PACKING_INDEX); index != header_.end()) {
++        const size_t begin = (*index)["data_offsets"][0].get<size_t>();
++        const size_t end   = (*index)["data_offsets"][1].get<size_t>();
++        std::vector<uint8_t> data(begin <= end && end <= file_size_ - data_start ? end - begin : 0);
++        file.clear();
++        file.seekg(static_cast<std::streamoff>(data_start + begin), std::ios::beg);
++        file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
++        if (!file || !packing.init(data)) {
++            set_error(error, "invalid index of the packed weights in '" + file_path + "'");
++            return false;
++        }
++    }
++
+     tensor_storages.clear();
+     for (auto& item : header_.items()) {
+         std::string name           = item.key();
+@@ -396,6 +411,15 @@ bool read_safetensors_file(const std::string& file_path,
+ 
+         size_t tensor_data_size = end - begin;
+ 
++        if (const auto packed = tensor_info.find("packed"); packed != tensor_info.end()) {
++            tensor_storage.packed = packing.tensor(*packed, static_cast<uint64_t>(tensor_storage.nbytes_to_read()), tensor_data_size);
++            if (tensor_storage.packed == nullptr) {
++                set_error(error, "invalid packed tensor '" + name + "'");
++                return false;
++            }
++            tensor_data_size = static_cast<size_t>(tensor_storage.nbytes_to_read());
++        }
++
+         bool tensor_size_ok;
+         if (dtype == "F8_E4M3") {
+             tensor_storage.is_f8_e4m3 = true;
+diff --git a/src/model_io/safetensors_packing.cpp b/src/model_io/safetensors_packing.cpp
+new file mode 100644
+index 0000000..faa3427
+--- /dev/null
++++ b/src/model_io/safetensors_packing.cpp
+@@ -0,0 +1,343 @@
++#include "safetensors_packing.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <cstdio>
++#include <fstream>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++
++#ifndef _WIN32
++#include <unistd.h>
++#endif
++
++#include "binary_io.h"
++#include "core/range_reader.h"
++#include "safetensors_io.h"
++
++using sd::weight_packing::Code;
++using sd::weight_packing::CodeLengths;
++using sd::weight_packing::PackedTensor;
++
++namespace sd {
++
++    static constexpr std::array<uint8_t, 8> INDEX_MAGIC = {'S', 'D', 'P', 'A', 'C', 'K', '0', '1'};
++    static constexpr size_t BLOCK_BYTES                 = 1024 * 1024;  // at most, unless 64 rows are larger
++
++    bool PackingIndex::init(const std::vector<uint8_t>& data) {
++        CodeLengths lengths;
++        const size_t head = INDEX_MAGIC.size() + lengths.size();
++        if (data.size() < head || (data.size() - head) % sizeof(uint32_t) != 0 ||
++            !std::equal(INDEX_MAGIC.begin(), INDEX_MAGIC.end(), data.begin())) {
++            return false;
++        }
++        std::copy_n(data.begin() + INDEX_MAGIC.size(), lengths.size(), lengths.begin());
++        block_sizes_.resize((data.size() - head) / sizeof(uint32_t));
++        memcpy(block_sizes_.data(), data.data() + head, block_sizes_.size() * sizeof(uint32_t));
++        code_ = std::make_shared<Code>();
++        return code_->init(lengths);
++    }
++
++    std::shared_ptr<const PackedTensor> PackingIndex::tensor(const nlohmann::json& entry, uint64_t tensor_bytes, uint64_t bytes_in_file) const {
++        if (code_ == nullptr || !entry.is_array() || entry.size() != 2 || !entry[0].is_number_unsigned() || !entry[1].is_number_unsigned()) {
++            return nullptr;
++        }
++        const uint64_t first       = entry[0].get<uint64_t>();
++        const uint64_t block_bytes = entry[1].get<uint64_t>();
++        if (block_bytes == 0 || tensor_bytes == 0) {
++            return nullptr;
++        }
++        const uint64_t blocks = (tensor_bytes - 1) / block_bytes + 1;
++        if (first > block_sizes_.size() || blocks > block_sizes_.size() - first) {
++            return nullptr;
++        }
++        auto packed         = std::make_shared<PackedTensor>();
++        packed->code        = code_;
++        packed->block_bytes = static_cast<size_t>(block_bytes);
++        packed->block_starts.reserve(blocks + 1);
++        packed->block_starts.push_back(0);
++        for (uint64_t i = first; i < first + blocks; ++i) {
++            packed->block_starts.push_back(packed->block_starts.back() + block_sizes_[i]);
++        }
++        return packed->block_starts.back() == bytes_in_file ? packed : nullptr;
++    }
++
++    // One step of the work: a range of the input that becomes a packed block, or is copied.
++    struct PackingStep {
++        uint64_t offset;
++        size_t size;
++        bool pack;
++    };
++
++    // Runs `make(step, buffer)` for all steps on several threads and `use(step, buffer)` for one after another in their
++    // order on this one. Stops as soon as one of them returns false.
++    template <typename Make, typename Use>
++    static bool run_in_order(size_t steps, int n_threads, const Make& make, const Use& use) {
++        struct Slot {
++            std::vector<uint8_t> data;
++            bool ready = false;
++        };
++        std::vector<Slot> slots(static_cast<size_t>(std::max(1, n_threads)) * 4);
++        std::mutex mutex;
++        std::condition_variable changed;
++        size_t next = 0, used = 0;
++        bool failed       = false;
++        const auto worker = [&] {
++            std::unique_lock<std::mutex> lock(mutex);
++            while (true) {
++                changed.wait(lock, [&] { return failed || next == steps || next < used + slots.size(); });
++                if (failed || next == steps) {
++                    return;
++                }
++                const size_t step = next++;
++                Slot& slot        = slots[step % slots.size()];
++                lock.unlock();
++                const bool made = make(step, slot.data);
++                lock.lock();
++                slot.ready = made;
++                failed     = failed || !made;
++                changed.notify_all();
++            }
++        };
++        std::vector<std::thread> threads;
++        for (int i = 0; i < std::max(1, n_threads); ++i) {
++            threads.emplace_back(worker);
++        }
++        {
++            std::unique_lock<std::mutex> lock(mutex);
++            while (used < steps) {
++                Slot& slot = slots[used % slots.size()];
++                changed.wait(lock, [&] { return failed || slot.ready; });
++                if (failed) {
++                    break;
++                }
++                lock.unlock();
++                const bool ok = use(used, slot.data);
++                lock.lock();
++                slot.ready = false;
++                failed     = failed || !ok;
++                ++used;
++                changed.notify_all();
++            }
++        }
++        for (auto& thread : threads) {
++            thread.join();
++        }
++        return !failed;
++    }
++
++    static bool write_packed_file(const std::string& input,
++                                  std::FILE* output,
++                                  int n_threads,
++                                  const std::function<bool(uint64_t, uint64_t)>& progress,
++                                  std::string& error) {
++        std::vector<TensorStorage> storages;
++        if (!read_safetensors_file(input, storages, &error)) {
++            return false;
++        }
++        std::unordered_map<std::string, size_t> block_bytes;
++        for (const TensorStorage& storage : storages) {
++            const size_t row = storage.w4_convrot_kind != 0 && storage.packed == nullptr ? static_cast<size_t>(storage.ne[0]) : 0;
++            if (row > 0 && storage.ne[1] % 64 == 0 && storage.nbytes() >= static_cast<int64_t>(BLOCK_BYTES)) {
++                // Whole attention heads (128 rows) if possible: the loader reads rows in such groups.
++                const size_t group         = row * (storage.ne[1] % 128 == 0 && row * 128 <= BLOCK_BYTES ? 128 : 64);
++                block_bytes[storage.name] = std::max<size_t>(1, BLOCK_BYTES / group) * group;
++            }
++        }
++        if (block_bytes.empty()) {
++            return false;
++        }
++
++        std::ifstream file(input, std::ios::binary);
++        std::array<uint8_t, 8> length{};
++        file.read(reinterpret_cast<char*>(length.data()), length.size());
++        std::string text(file ? static_cast<size_t>(model_io::read_u64(length.data())) : 0, '\0');
++        file.read(text.data(), static_cast<std::streamsize>(text.size()));
++        nlohmann::json header = nlohmann::json::parse(text, nullptr, false);
++        if (!file || !header.is_object()) {
++            error = "cannot read the header of '" + input + "'";
++            return false;
++        }
++
++        // The tensors stay in their order.
++        struct Tensor {
++            uint64_t begin, end;
++            nlohmann::json* info;
++            size_t block_bytes;
++        };
++        std::vector<Tensor> tensors;
++        for (auto& item : header.items()) {
++            if (item.key() != "__metadata__") {
++                const auto& offsets = item.value()["data_offsets"];
++                const auto found    = block_bytes.find(item.key());
++                tensors.push_back({offsets[0].get<uint64_t>(), offsets[1].get<uint64_t>(), &item.value(),
++                                   found == block_bytes.end() ? 0 : found->second});
++            }
++        }
++        std::sort(tensors.begin(), tensors.end(), [](const Tensor& a, const Tensor& b) { return a.begin < b.begin; });
++
++        const uint64_t data_start = length.size() + text.size();
++        std::vector<PackingStep> steps;
++        std::vector<size_t> samples;
++        uint64_t total  = 0;
++        uint64_t blocks = 0;
++        for (Tensor& tensor : tensors) {
++            const uint64_t first = blocks;
++            const size_t size    = tensor.block_bytes > 0 ? tensor.block_bytes : BLOCK_BYTES;
++            for (uint64_t offset = tensor.begin; offset < tensor.end; offset += size) {
++                if (tensor.block_bytes > 0 && blocks++ % 32 == 0) {
++                    samples.push_back(steps.size());
++                }
++                steps.push_back({data_start + offset, static_cast<size_t>(std::min<uint64_t>(size, tensor.end - offset)), tensor.block_bytes > 0});
++                total += steps.back().size;
++            }
++            if (tensor.block_bytes > 0) {
++                (*tensor.info)["packed"] = {first, tensor.block_bytes};
++            }
++        }
++
++        // The code comes from a part of the blocks. It has to be known before the first one is packed.
++        RangeReader reader(input, true);
++        std::array<uint64_t, 256> counts{};
++        const auto read_step = [&](const PackingStep& step, std::vector<uint8_t>& buffer) { return reader.read(buffer, step.offset, step.size); };
++        Code code;
++        CodeLengths lengths;
++        bool ok = run_in_order(
++            samples.size(), n_threads,
++            [&](size_t i, std::vector<uint8_t>& sample) {
++                std::vector<uint8_t> buffer;
++                const PackingStep& step = steps[samples[i]];
++                const uint8_t* data     = read_step(step, buffer);
++                if (data != nullptr) {
++                    sample.assign(data, data + step.size);
++                }
++                return data != nullptr;
++            },
++            [&](size_t, const std::vector<uint8_t>& sample) {
++                for (uint8_t byte : sample) {
++                    ++counts[byte];
++                }
++                return true;
++            });
++        if (ok) {
++            lengths = weight_packing::code_lengths(counts);
++            ok      = code.init(lengths);
++        }
++        if (!ok) {
++            error = "cannot read '" + input + "'";
++            return false;
++        }
++
++        // The numbers in the final header can only be shorter than these: leave room for it and write it at the end.
++        nlohmann::json& index_info  = header[PACKING_INDEX];
++        const uint64_t index_bytes  = INDEX_MAGIC.size() + lengths.size() + blocks * sizeof(uint32_t);
++        index_info                  = {{"dtype", "U8"}, {"shape", {index_bytes}}, {"data_offsets", {total, total + index_bytes}}};
++        const size_t header_size    = (header.dump().size() + 7) & ~static_cast<size_t>(7);
++        const std::string no_header(length.size() + header_size, '\0');
++        ok = std::fwrite(no_header.data(), 1, no_header.size(), output) == no_header.size();
++
++        std::vector<uint32_t> block_sizes;
++        std::vector<uint64_t> step_ends;
++        uint64_t written = 0, done = 0;
++        std::atomic<bool> stopped{false}, damaged{false};
++        ok = ok && run_in_order(
++                       steps.size(), n_threads,
++                       [&](size_t i, std::vector<uint8_t>& result) {
++                           thread_local std::vector<uint8_t> buffer, check;
++                           const PackingStep& step = steps[i];
++                           const uint8_t* data     = read_step(step, buffer);
++                           result.clear();
++                           if (data == nullptr) {
++                               return false;
++                           }
++                           if (!step.pack) {
++                               result.assign(data, data + step.size);
++                               return true;
++                           }
++                           code.pack(data, step.size, result);
++                           check.resize(step.size);
++                           if (!code.unpack(result.data(), result.size(), check.data(), step.size) || memcmp(check.data(), data, step.size) != 0) {
++                               damaged = true;
++                               return false;
++                           }
++                           return true;
++                       },
++                       [&](size_t i, const std::vector<uint8_t>& result) {
++                           if (steps[i].pack) {
++                               block_sizes.push_back(static_cast<uint32_t>(result.size()));
++                           }
++                           written += result.size();
++                           done += steps[i].size;
++                           step_ends.push_back(written);
++                           if (progress && !progress(done, total)) {
++                               stopped = true;
++                               return false;
++                           }
++                           return std::fwrite(result.data(), 1, result.size(), output) == result.size();
++                       });
++        if (ok) {
++            size_t step    = 0;
++            uint64_t begin = 0;
++            for (Tensor& tensor : tensors) {
++                const size_t size = tensor.block_bytes > 0 ? tensor.block_bytes : BLOCK_BYTES;
++                step += static_cast<size_t>((tensor.end - tensor.begin + size - 1) / size);
++                const uint64_t end             = step > 0 ? step_ends[step - 1] : 0;
++                (*tensor.info)["data_offsets"] = {begin, end};
++                begin                          = end;
++            }
++            index_info["data_offsets"] = {written, written + index_bytes};
++            text                       = header.dump();
++            text.resize(std::max(text.size(), header_size), ' ');
++            for (size_t i = 0; i < length.size(); ++i) {
++                length[i] = static_cast<uint8_t>(static_cast<uint64_t>(header_size) >> (8 * i));
++            }
++            const auto write = [&](const void* data, size_t size) { return std::fwrite(data, 1, size, output) == size; };
++            ok = text.size() == header_size && write(INDEX_MAGIC.data(), INDEX_MAGIC.size()) && write(lengths.data(), lengths.size()) &&
++                 write(block_sizes.data(), block_sizes.size() * sizeof(uint32_t)) && std::fflush(output) == 0;
++#ifndef _WIN32
++            // The header makes the file valid: it comes when everything else is on the storage.
++            ok = ok && fsync(fileno(output)) == 0;
++#endif
++            ok = ok && std::fseek(output, 0, SEEK_SET) == 0 && write(length.data(), length.size()) && write(text.data(), text.size()) &&
++                 std::fflush(output) == 0;
++#ifndef _WIN32
++            ok = ok && fsync(fileno(output)) == 0;
++#endif
++        }
++        if (!ok) {
++            error = stopped ? "stopped" : damaged ? "a packed block differs from the original" : "cannot read '" + input + "' or write the packed file";
++        }
++        return ok;
++    }
++
++    bool pack_safetensors_file(const std::string& input,
++                               const std::string& output,
++                               int n_threads,
++                               const std::function<bool(uint64_t, uint64_t)>& progress,
++                               std::string& error) {
++        error.clear();
++        std::FILE* file = std::fopen(output.c_str(), "wb");
++        if (file == nullptr) {
++            error = "cannot create '" + output + "'";
++            return false;
++        }
++        bool ok = false;
++        try {
++            ok = write_packed_file(input, file, n_threads, progress, error);
++        } catch (const std::exception& e) {
++            error = e.what();
++        }
++        if (std::fclose(file) != 0 && ok) {
++            ok    = false;
++            error = "cannot write '" + output + "'";
++        }
++        if (!ok) {
++            std::remove(output.c_str());
++        }
++        return ok;
++    }
++
++}  // namespace sd
+diff --git a/src/model_io/safetensors_packing.h b/src/model_io/safetensors_packing.h
+new file mode 100644
+index 0000000..9430fb7
+--- /dev/null
++++ b/src/model_io/safetensors_packing.h
+@@ -0,0 +1,43 @@
++#ifndef __SD_MODEL_IO_SAFETENSORS_PACKING_H__
++#define __SD_MODEL_IO_SAFETENSORS_PACKING_H__
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "json.hpp"
++#include "weight_packing.h"
++
++// Safetensors files with packed 4-bit weights (weight_packing.h). A packed tensor keeps its dtype and shape, but its
++// data_offsets span only its blocks, and it has one more entry: "packed": [first block, bytes per block]. The U8 tensor
++// PACKING_INDEX holds the code and the sizes of all blocks. A reader that does not know this reports a wrong size.
++namespace sd {
++
++    constexpr char PACKING_INDEX[] = "weight_packing.index";
++
++    class PackingIndex {
++    public:
++        // `data` is what the tensor PACKING_INDEX holds.
++        bool init(const std::vector<uint8_t>& data);
++        // Null if the entry does not fit the index or the tensor.
++        std::shared_ptr<const weight_packing::PackedTensor> tensor(const nlohmann::json& entry, uint64_t tensor_bytes, uint64_t bytes_in_file) const;
++
++    private:
++        std::shared_ptr<weight_packing::Code> code_;
++        std::vector<uint32_t> block_sizes_;
++    };
++
++    // Writes the file `input` to `output` with its ConvRot INT4 weights packed. Every block is unpacked again and compared.
++    // `progress` gets the bytes read so far and all bytes; it stops the work by returning false. On failure there is no
++    // `output`. Fails with an empty `error` if there is nothing to pack.
++    bool pack_safetensors_file(const std::string& input,
++                               const std::string& output,
++                               int n_threads,
++                               const std::function<bool(uint64_t, uint64_t)>& progress,
++                               std::string& error);
++
++}  // namespace sd
++
++#endif  // __SD_MODEL_IO_SAFETENSORS_PACKING_H__
 diff --git a/src/model_io/tensor_storage.h b/src/model_io/tensor_storage.h
-index 70edbd0..db31d22 100644
+index 70edbd0..9ef1502 100644
 --- a/src/model_io/tensor_storage.h
 +++ b/src/model_io/tensor_storage.h
-@@ -34,6 +34,9 @@ struct TensorStorage {
+@@ -4,12 +4,14 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <memory>
+ #include <sstream>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "ggml.h"
++#include "weight_packing.h"
+ 
+ #define SD_MAX_DIMS 5
+ 
+@@ -34,6 +36,11 @@ struct TensorStorage {
      uint64_t file_revision = 0;
      int index_in_zip       = -1;  // >= means stored in a zip file
      uint64_t offset        = 0;   // offset in file
 +    // > 0: one value (or row) per output column of an attention head projection, and the first `paired_rope_heads`
 +    // heads are put into the order for a RoPE that turns neighbouring columns while loading, see row_order.h.
 +    int paired_rope_heads  = 0;
++    // Set if the file holds the tensor packed. `offset` is where its first block begins.
++    std::shared_ptr<const sd::weight_packing::PackedTensor> packed;
  
      TensorStorage() = default;
  
+@@ -68,6 +75,11 @@ struct TensorStorage {
+         }
+     }
+ 
++    // Bytes that the tensor takes up in the file.
++    uint64_t nbytes_in_file() const {
++        return packed != nullptr ? packed->block_starts.back() : static_cast<uint64_t>(nbytes_to_read());
++    }
++
+     void unsqueeze() {
+         if (n_dims == 2) {
+             n_dims = 4;
+@@ -79,6 +91,7 @@ struct TensorStorage {
+     }
+ 
+     std::vector<TensorStorage> chunk(size_t n) {
++        GGML_ASSERT(packed == nullptr);
+         std::vector<TensorStorage> chunks;
+         uint64_t chunk_size = nbytes_to_read() / n;
+         // printf("%d/%d\n", chunk_size, nbytes_to_read());
+diff --git a/src/model_io/weight_packing.h b/src/model_io/weight_packing.h
+new file mode 100644
+index 0000000..1c281f6
+--- /dev/null
++++ b/src/model_io/weight_packing.h
+@@ -0,0 +1,263 @@
++#ifndef __SD_MODEL_IO_WEIGHT_PACKING_H__
++#define __SD_MODEL_IO_WEIGHT_PACKING_H__
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <memory>
++#include <vector>
++
++// Lossless packing of 4-bit weights. A model that does not fit into the device's memory is read from storage again in
++// every step, and that takes longer than the calculations. The values of a 4-bit weight are far from evenly
++// distributed: a Huffman code for bytes (two weights each) makes them about a quarter smaller, and a phone unpacks
++// them several times faster than its storage delivers them.
++//
++// A file has one code for all its packed tensors. A tensor consists of blocks that can be unpacked on their own.
++// A block starts with the sizes of its streams (u32), then the streams follow and SPARE bytes, which are never used but
++// let the reader load 8 bytes at a time. Stream i holds the i-th part of the block's bytes, first bit first.
++namespace sd::weight_packing {
++
++    constexpr int CODE_BITS          = 11;  // longest code
++    constexpr size_t STREAMS         = 8;
++    constexpr size_t SPARE           = 8;
++    constexpr size_t LOOKUPS_PER_LOAD = 5;  // a load gives at least 56 bits
++    static_assert(LOOKUPS_PER_LOAD * CODE_BITS <= 56);
++
++    using CodeLengths = std::array<uint8_t, 256>;
++
++    // The best code lengths of at most CODE_BITS for these counts (package-merge). Every byte gets a code.
++    inline CodeLengths code_lengths(const std::array<uint64_t, 256>& counts) {
++        struct Package {
++            uint64_t weight;
++            std::array<uint16_t, 256> uses;
++        };
++        const auto lighter = [](const Package& a, const Package& b) { return a.weight < b.weight; };
++        std::vector<Package> single(256);
++        for (size_t i = 0; i < single.size(); ++i) {
++            single[i]         = {counts[i] * 1024 + 1, {}};
++            single[i].uses[i] = 1;
++        }
++        std::stable_sort(single.begin(), single.end(), lighter);
++        std::vector<Package> packages;
++        for (int level = 0; level < CODE_BITS; ++level) {
++            std::vector<Package> pairs;
++            for (size_t i = 0; i + 1 < packages.size(); i += 2) {
++                Package pair = packages[i];
++                pair.weight += packages[i + 1].weight;
++                for (size_t j = 0; j < pair.uses.size(); ++j) {
++                    pair.uses[j] += packages[i + 1].uses[j];
++                }
++                pairs.push_back(pair);
++            }
++            packages.clear();
++            std::merge(single.begin(), single.end(), pairs.begin(), pairs.end(), std::back_inserter(packages), lighter);
++        }
++        CodeLengths lengths{};
++        for (size_t i = 0; i < 2 * lengths.size() - 2; ++i) {
++            for (size_t j = 0; j < lengths.size(); ++j) {
++                lengths[j] += static_cast<uint8_t>(packages[i].uses[j]);
++            }
++        }
++        return lengths;
++    }
++
++    class Code {
++    public:
++        // False if the lengths do not make a complete code.
++        bool init(const CodeLengths& lengths) {
++            uint32_t next = 0;
++            lengths_      = lengths;
++            for (int bits = 1; bits <= CODE_BITS; ++bits) {
++                const uint32_t entries = 1u << (CODE_BITS - bits);
++                for (size_t byte = 0; byte < lengths.size(); ++byte) {
++                    if (lengths[byte] != bits) {
++                        continue;
++                    }
++                    if (next + entries > one_.size()) {
++                        return false;
++                    }
++                    codes_[byte] = static_cast<uint16_t>(next / entries);
++                    std::fill_n(one_.begin() + next, entries, static_cast<uint16_t>(bits | byte << 8));
++                    next += entries;
++                }
++            }
++            if (next != one_.size()) {
++                return false;
++            }
++            for (uint32_t i = 0; i < two_.size(); ++i) {
++                const uint32_t first = one_[i];
++                const uint32_t bits  = first & 0xff;
++                const uint32_t then  = one_[(i << bits) & (one_.size() - 1)];
++                const uint32_t total = bits + (then & 0xff);
++                two_[i]              = total <= CODE_BITS ? total | 2 << 8 | (first >> 8) << 16 | (then >> 8) << 24
++                                                          : bits | 1 << 8 | (first >> 8) << 16;
++            }
++            return true;
++        }
++
++        // Adds a block for `size` bytes, a multiple of STREAMS, to `packed`.
++        void pack(const uint8_t* data, size_t size, std::vector<uint8_t>& packed) const {
++            const size_t start = packed.size();
++            const size_t part  = size / STREAMS;
++            packed.resize(start + STREAMS * sizeof(uint32_t));
++            for (size_t stream = 0; stream < STREAMS; ++stream) {
++                const size_t stream_start = packed.size();
++                uint64_t bits             = 0;
++                int count                 = 0;
++                for (size_t i = stream * part; i < (stream + 1) * part; ++i) {
++                    bits = bits << lengths_[data[i]] | codes_[data[i]];
++                    count += lengths_[data[i]];
++                    for (; count >= 8; count -= 8) {
++                        packed.push_back(static_cast<uint8_t>(bits >> (count - 8)));
++                    }
++                }
++                if (count > 0) {
++                    packed.push_back(static_cast<uint8_t>(bits << (8 - count)));
++                }
++                const auto stream_size = static_cast<uint32_t>(packed.size() - stream_start);
++                memcpy(packed.data() + start + stream * sizeof(stream_size), &stream_size, sizeof(stream_size));
++            }
++            packed.resize(packed.size() + SPARE);
++        }
++
++        // Unpacks a block into `size` bytes. False if it is damaged; nothing outside of both ranges is touched.
++        bool unpack(const uint8_t* packed, size_t packed_size, uint8_t* data, size_t size) const {
++            constexpr size_t HEADER = STREAMS * sizeof(uint32_t);
++            if (size % STREAMS != 0 || packed_size < HEADER + SPARE) {
++                return false;
++            }
++            const uint8_t* const last_load = packed + packed_size - SPARE;
++            const uint8_t* next            = packed + HEADER;
++            const size_t part              = size / STREAMS;
++            Stream streams[STREAMS];
++            for (size_t i = 0; i < STREAMS; ++i) {
++                uint32_t stream_size;
++                memcpy(&stream_size, packed + i * sizeof(stream_size), sizeof(stream_size));
++                if (stream_size > static_cast<size_t>(last_load - next)) {
++                    return false;
++                }
++                streams[i] = {next, next + stream_size, data + i * part, data + (i + 1) * part, load(next)};
++                next += stream_size;
++            }
++            for (size_t i = 0; i < STREAMS; i += 4) {
++                unpack_most(streams[i], streams[i + 1], streams[i + 2], streams[i + 3], last_load);
++            }
++            return std::all_of(streams, streams + STREAMS, [&](Stream& stream) { return unpack_rest(stream, last_load); });
++        }
++
++    private:
++        struct Stream {
++            const uint8_t* in;
++            const uint8_t* in_end;
++            uint8_t* out;
++            uint8_t* out_end;
++            uint64_t bits;  // what comes next, from the top; the lowest bit that is set tells how many were used since the load
++        };
++
++        static uint64_t load(const uint8_t* in) {
++            uint64_t value;
++            memcpy(&value, in, sizeof(value));
++            return __builtin_bswap64(value) | 1;
++        }
++
++        static void reload(const uint8_t*& in, uint64_t& bits) {
++            const int used = __builtin_ctzll(bits);
++            in += used >> 3;
++            bits = load(in) << (used & 7);
++        }
++
++        // Up to two bytes per lookup, as long as neither a load nor a write can leave its range. Four streams at a time:
++        // what they need still fits into the registers.
++        void unpack_most(Stream& a, Stream& b, Stream& c, Stream& d, const uint8_t* last_load) const {
++            constexpr ptrdiff_t MAX_IN = 7, MAX_OUT = 2 * LOOKUPS_PER_LOAD;
++            const auto rounds = [&](const Stream& stream) {
++                return std::min((last_load - stream.in) / MAX_IN, (stream.out_end - stream.out) / MAX_OUT);
++            };
++            const uint32_t* const table = two_.data();
++            const auto lookup           = [table](uint64_t& bits, uint8_t*& out) {
++                const uint32_t entry = table[bits >> (64 - CODE_BITS)];
++                const auto bytes     = static_cast<uint16_t>(entry >> 16);
++                memcpy(out, &bytes, sizeof(bytes));
++                bits <<= entry & 63;
++                out += (entry >> 8) & 3;
++            };
++            Stream s[4] = {a, b, c, d};
++            for (ptrdiff_t n; (n = std::min({rounds(s[0]), rounds(s[1]), rounds(s[2]), rounds(s[3])})) > 0;) {
++                const uint8_t *in0 = s[0].in, *in1 = s[1].in, *in2 = s[2].in, *in3 = s[3].in;
++                uint8_t *out0 = s[0].out, *out1 = s[1].out, *out2 = s[2].out, *out3 = s[3].out;
++                uint64_t bits0 = s[0].bits, bits1 = s[1].bits, bits2 = s[2].bits, bits3 = s[3].bits;
++                for (; n > 0; --n) {
++                    for (size_t i = 0; i < LOOKUPS_PER_LOAD; ++i) {
++                        lookup(bits0, out0);
++                        lookup(bits1, out1);
++                        lookup(bits2, out2);
++                        lookup(bits3, out3);
++                    }
++                    reload(in0, bits0);
++                    reload(in1, bits1);
++                    reload(in2, bits2);
++                    reload(in3, bits3);
++                }
++                s[0].in = in0, s[1].in = in1, s[2].in = in2, s[3].in = in3;
++                s[0].out = out0, s[1].out = out1, s[2].out = out2, s[3].out = out3;
++                s[0].bits = bits0, s[1].bits = bits1, s[2].bits = bits2, s[3].bits = bits3;
++            }
++            a = s[0], b = s[1], c = s[2], d = s[3];
++        }
++
++        // Byte by byte to the end, which has to be the end of the stream too.
++        bool unpack_rest(Stream stream, const uint8_t* last_load) const {
++            while (stream.out < stream.out_end) {
++                const uint16_t entry = one_[stream.bits >> (64 - CODE_BITS)];
++                *stream.out++        = static_cast<uint8_t>(entry >> 8);
++                stream.bits <<= entry & 63;
++                if (stream.in + (__builtin_ctzll(stream.bits) >> 3) > last_load) {
++                    return false;
++                }
++                reload(stream.in, stream.bits);
++            }
++            return stream.in + (__builtin_ctzll(stream.bits) + 7) / 8 == stream.in_end;
++        }
++
++        CodeLengths lengths_{};
++        std::array<uint16_t, 256> codes_{};
++        std::array<uint16_t, 1 << CODE_BITS> one_{};  // number of bits, byte
++        std::array<uint32_t, 1 << CODE_BITS> two_{};  // number of bits, number of bytes (1 or 2), bytes
++    };
++
++    // Where a tensor's blocks are, relative to the first one; each holds `block_bytes` of the tensor, the last one the rest.
++    struct PackedTensor {
++        std::shared_ptr<const Code> code;
++        size_t block_bytes = 0;
++        std::vector<uint64_t> block_starts;  // one more than there are blocks: the end
++
++        // Unpacks the bytes [offset, offset + size) of a tensor with `total` bytes. They have to be whole blocks.
++        // `blocks` is what the file has at range(offset, size).
++        bool unpack(const uint8_t* blocks, uint8_t* data, size_t offset, size_t size, size_t total) const {
++            const size_t first = offset / block_bytes;
++            for (size_t i = first, done = 0; done < size; ++i) {
++                const size_t bytes = std::min(block_bytes, total - offset - done);
++                if (done + bytes > size || !code->unpack(blocks + (block_starts[i] - block_starts[first]),
++                                                         block_starts[i + 1] - block_starts[i], data + done, bytes)) {
++                    return false;
++                }
++                done += bytes;
++            }
++            return offset % block_bytes == 0;
++        }
++
++        struct Range {
++            uint64_t offset;
++            size_t size;
++        };
++        Range range(size_t offset, size_t size) const {
++            const uint64_t start = block_starts[offset / block_bytes];
++            return {start, static_cast<size_t>(block_starts[(offset + size + block_bytes - 1) / block_bytes] - start)};
++        }
++    };
++
++}  // namespace sd::weight_packing
++
++#endif  // __SD_MODEL_IO_WEIGHT_PACKING_H__
 diff --git a/src/model_loader.cpp b/src/model_loader.cpp
-index 69d2e26..7334881 100644
+index 69d2e26..8170aff 100644
 --- a/src/model_loader.cpp
 +++ b/src/model_loader.cpp
 @@ -9,6 +9,7 @@
@@ -1772,22 +3426,31 @@ index 69d2e26..7334881 100644
              return VERSION_MINIMAX_H3;
          }
          if (tensor_storage.name.find("model.diffusion_model.blocks.0.cross_attn.norm_k.weight") != std::string::npos) {
-@@ -921,6 +926,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
+@@ -921,6 +926,8 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
  
              if (tensor_storage.is_f64 ||
                  tensor_storage.is_i64 ||
 +                tensor_storage.paired_rope_heads > 0 ||
++                tensor_storage.packed != nullptr ||
                  tensor_storage.type != dst_tensor->type) {
                  continue;
              }
-@@ -999,15 +1005,19 @@ static size_t load_part_bytes(const TensorStorage& source, ggml_tensor* dst) {
+@@ -999,30 +1006,41 @@ static size_t load_part_bytes(const TensorStorage& source, ggml_tensor* dst) {
          source.nbytes_to_read() != ggml_nbytes(dst) || !ggml_is_contiguous(dst)) {
          return 0;
      }
-+    const size_t head = sd::row_order::head_bytes(source);  // a part has to hold whole heads
++    // A part has to hold whole heads and whole packed blocks.
++    size_t unit = 1;
++    if (const size_t head = sd::row_order::head_bytes(source); head > 0) {
++        unit = head;
++    }
++    if (source.packed != nullptr) {
++        unit = std::lcm(unit, source.packed->block_bytes);
++    }
++    const auto part_of_whole_units = [](size_t unit) { return std::max<size_t>(1, LOAD_PART_BYTES / unit) * unit; };
      if (ggml_backend_buffer_is_host(dst->buffer)) {
 -        return LOAD_PART_BYTES;
-+        return head == 0 ? LOAD_PART_BYTES : std::max<size_t>(1, LOAD_PART_BYTES / head) * head;
++        return part_of_whole_units(unit);
      }
      if (!can_set_tensors_in_parallel(dst)) {
          return 0;
@@ -1795,26 +3458,111 @@ index 69d2e26..7334881 100644
      const auto part_size = reinterpret_cast<hexagon_part_size_fn>(
          hexagon_buffer_proc(dst, "ggml_backend_hexagon_set_tensor_part_size"));
 -    const size_t unit = part_size != nullptr ? part_size(dst) : 0;
-+    size_t unit = part_size != nullptr ? part_size(dst) : 0;
-+    if (unit > 0 && head > 0) {
-+        unit = std::lcm(unit, head);
-+    }
-     return unit == 0 ? 0 : std::max<size_t>(1, LOAD_PART_BYTES / unit) * unit;
+-    return unit == 0 ? 0 : std::max<size_t>(1, LOAD_PART_BYTES / unit) * unit;
++    const size_t device_unit = part_size != nullptr ? part_size(dst) : 0;
++    return device_unit == 0 ? 0 : part_of_whole_units(std::lcm(unit, device_unit));
  }
  
-@@ -1192,9 +1202,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ // Threads for tensors that are split into parts: more than the compute threads, the parts even out the
+-// different speeds of the cores. Threads that read past the page cache mostly wait for the storage.
+-static int split_load_threads(int n_threads, bool direct) {
++// different speeds of the cores. Threads that read past the page cache mostly wait for the storage. With packed
++// tensors there have to be more of them, or too few reads are under way while the others unpack.
++static int split_load_threads(int n_threads, bool direct, bool packed) {
+     const int cores = static_cast<int>(std::thread::hardware_concurrency());
+-    return std::max(n_threads, direct ? std::min(cores, 8) : std::min(cores - 3, 6));
++    return std::max(n_threads, direct ? std::min(cores, 8) * (packed ? 2 : 1) : std::min(cores - 3, 6));
+ }
+ 
+ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                bool enable_mmap,
+                                const std::set<std::string>* target_tensor_names,
+                                bool log_progress,
+-                               bool uncached) {
++                               bool uncached,
++                               const std::function<void()>& on_almost_all_started) {
+     if (!validate_sources(target_tensor_names)) {
+         return false;
+     }
+@@ -1098,6 +1116,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         items.reserve(tensors_to_process.size());
+         const bool may_split = !is_zip && !mmapped && sd_fast_kernel_enabled("LOCALDREAM_FAST_LOAD");
+         bool split           = false;
++        bool packed          = false;
+         for (size_t i = 0; i < tensors_to_process.size(); ++i) {
+             const TensorStorage& source = *tensors_to_process[i];
+             LoadItem item;
+@@ -1117,7 +1136,8 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         item.size = std::min(part, total - item.offset);
+                         items.push_back(item);
+                     }
+-                    split = true;
++                    split  = true;
++                    packed = packed || source.packed != nullptr;
+                     continue;
+                 }
+             }
+@@ -1128,12 +1148,15 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         if (split) {
+             reader = std::make_unique<sd::RangeReader>(file_path, uncached);
+         }
+-        int n_threads = is_zip ? 1 : std::min(split ? split_load_threads(num_threads_to_use, reader->direct()) : num_threads_to_use, (int)items.size());
++        int n_threads = is_zip ? 1 : std::min(split ? split_load_threads(num_threads_to_use, reader->direct(), packed) : num_threads_to_use, (int)items.size());
+         if (n_threads < 1) {
+             n_threads = 1;
+         }
+         last_n_threads = n_threads;
+ 
++        const bool last_file = total_tensors_processed + tensors_to_process.size() == total_tensors_to_process;
++        // Whoever loads next needs some time to get going: until then these are still being read.
++        const size_t last_items = std::min(items.size(), static_cast<size_t>(n_threads) * 2);
+         std::atomic<size_t> tensor_idx(0);
+         std::vector<std::thread> workers;
+         std::mutex backend_tensor_set_mutex;
+@@ -1173,12 +1196,16 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                 }
+ 
+                 std::vector<uint8_t> read_buffer;
++                std::vector<uint8_t> unpack_buffer;
+                 std::vector<uint8_t> convert_buffer;
+                 std::vector<uint8_t> zip_entry_buffer;
+ 
+                 while (true) {
+                     int64_t t0, t1;
+                     size_t idx = tensor_idx.fetch_add(1);
++                    if (idx + last_items == items.size() && last_file && on_almost_all_started) {
++                        on_almost_all_started();
++                    }
+                     if (idx >= items.size() || failed) {
+                         break;
+                     }
+@@ -1190,11 +1217,20 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     t0 = ggml_time_ms();
+ 
                      if (item.size > 0) {
-                         const bool host     = ggml_backend_buffer_is_host(dst_tensor->buffer);
-                         const auto offset   = tensor_storage.offset + item.offset;
+-                        const bool host     = ggml_backend_buffer_is_host(dst_tensor->buffer);
+-                        const auto offset   = tensor_storage.offset + item.offset;
 -                        const uint8_t* part = nullptr;
-+                        uint8_t* part       = nullptr;
-                         if (!host && reader->valid()) {
+-                        if (!host && reader->valid()) {
 -                            part = reader->read(read_buffer, offset, item.size);
++                        const bool host   = ggml_backend_buffer_is_host(dst_tensor->buffer);
++                        const auto offset = tensor_storage.offset + item.offset;
++                        uint8_t* part     = nullptr;
++                        if (tensor_storage.packed != nullptr) {
++                            const auto range      = tensor_storage.packed->range(item.offset, item.size);
++                            const uint8_t* blocks = reader->read(read_buffer, tensor_storage.offset + range.offset, range.size);
++                            unpack_buffer.resize(host ? 0 : std::max(unpack_buffer.size(), item.size));
++                            uint8_t* dst = host ? static_cast<uint8_t*>(dst_tensor->data) + item.offset : unpack_buffer.data();
++                            if (blocks != nullptr &&
++                                tensor_storage.packed->unpack(blocks, dst, item.offset, item.size, ggml_nbytes(dst_tensor))) {
++                                part = dst;
++                            }
++                        } else if (!host && reader->valid()) {
 +                            part = const_cast<uint8_t*>(reader->read(read_buffer, offset, item.size));
                          } else {
                              uint8_t* dst = static_cast<uint8_t*>(dst_tensor->data) + item.offset;
                              if (!host) {
-@@ -1212,6 +1222,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1212,6 +1248,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                          }
                          t1 = ggml_time_ms();
                          read_time_ms.fetch_add(t1 - t0);
@@ -1822,7 +3570,23 @@ index 69d2e26..7334881 100644
                          if (!host) {
                              const auto set_part = reinterpret_cast<hexagon_set_part_fn>(
                                  hexagon_buffer_proc(dst_tensor, "ggml_backend_hexagon_set_tensor_part"));
-@@ -1342,6 +1353,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1248,7 +1285,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     size_t nbytes_to_read = tensor_storage.nbytes_to_read();
+ 
+                     auto read_data = [&](char* buf, size_t n) -> bool {
+-                        if (zip != nullptr) {
++                        if (tensor_storage.packed != nullptr) {
++                            const auto range      = tensor_storage.packed->range(0, n);
++                            const uint8_t* blocks = sd::RangeReader(file_path, uncached).read(unpack_buffer, tensor_storage.offset, range.size);
++                            if (blocks == nullptr || !tensor_storage.packed->unpack(blocks, (uint8_t*)buf, 0, n, n)) {
++                                LOG_ERROR("read packed tensor data failed: '%s'", file_path.c_str());
++                                return false;
++                            }
++                        } else if (zip != nullptr) {
+                             if (zip_entry_openbyindex(zip, tensor_storage.index_in_zip) != 0) {
+                                 LOG_ERROR("failed to open zip entry for tensor '%s'", tensor_storage.name.c_str());
+                                 return false;
+@@ -1342,6 +1386,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                      read_time_ms.fetch_add(t1 - t0);
  
                      t0 = ggml_time_ms();
@@ -1830,8 +3594,31 @@ index 69d2e26..7334881 100644
                      if (tensor_storage.is_f64) {
                          f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
                      } else if (tensor_storage.is_i64) {
+diff --git a/src/model_loader.h b/src/model_loader.h
+index 8907014..f71a82a 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -98,7 +98,7 @@ public:
+         }
+         path   = file_paths_[source.file_index];
+         offset = source.offset;
+-        size   = static_cast<uint64_t>(source.nbytes_to_read());
++        size   = source.nbytes_in_file();
+         return true;
+     }
+ 
+@@ -138,7 +138,8 @@ public:
+                       bool use_mmap                                    = false,
+                       const std::set<std::string>* target_tensor_names = nullptr,
+                       bool log_progress                                = true,
+-                      bool uncached                                    = false);  // will not be read again soon
++                      bool uncached                                    = false,  // will not be read again soon
++                      const std::function<void()>& on_almost_all_started = {});  // time for the next load
+     bool load_tensors(std::map<std::string, ggml_tensor*>& tensors,
+                       std::set<std::string> ignore_tensors = {},
+                       bool use_mmap                        = false);
 diff --git a/src/model_loader_files.cpp b/src/model_loader_files.cpp
-index 181b619..cad021a 100644
+index 181b619..d594bda 100644
 --- a/src/model_loader_files.cpp
 +++ b/src/model_loader_files.cpp
 @@ -43,6 +43,41 @@ void ModelLoader::invalidate_file_data() {
@@ -1884,18 +3671,362 @@ index 181b619..cad021a 100644
      set_wtype_override(wtype_override_, tensor_type_rules_);
  }
  
+@@ -147,7 +183,7 @@ bool ModelLoader::add_file_impl(const std::string& path, const std::string& pref
+         }
+         if (tensor.index_in_zip < 0) {
+             const auto& stamp = physical_files[tensor.file_index];
+-            if (tensor.offset > stamp.size || elements / block_size * type_size > stamp.size - tensor.offset) {
++            if (tensor.offset > stamp.size || tensor.nbytes_in_file() > stamp.size - tensor.offset) {
+                 LOG_ERROR("tensor '%s' extends beyond its model file", tensor.name.c_str());
+                 return false;
+             }
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index fb129c3..326aa37 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -950,7 +950,8 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+ }
+ 
+ // Fills tensors that have their memory. Runs on the loader thread too, so it leaves the states alone.
+-bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool log_progress, bool uncached) {
++bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool log_progress, bool uncached,
++                                const std::function<void()>& on_almost_all_started) {
+     using ReadGroup = std::pair<ModelLoader::FileId, SDVersion>;
+     using ReadBatch = std::map<std::string, std::vector<TensorState*>>;
+     std::map<ReadGroup, std::vector<ReadBatch>> groups;
+@@ -969,6 +970,7 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool lo
+         }
+         (*batch)[state->name].push_back(state);
+     }
++    const bool only_batch = groups.size() == 1 && groups.begin()->second.size() == 1;
+     for (auto& group : groups) {
+         for (auto& batch : group.second) {
+             std::set<std::string> names;
+@@ -987,7 +989,8 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool lo
+                 return true;
+             };
+             const auto file = group.first.first;
+-            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names, log_progress, uncached)
++            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names, log_progress, uncached,
++                                                                         only_batch ? on_almost_all_started : std::function<void()>())
+                                         : model_loader_.load_file_tensors(file, group.first.second, callback, names, enable_mmap_);
+             if (!success || loaded != names)
+                 return false;
+@@ -1119,6 +1122,7 @@ void ModelManager::release_compute_staging_blocks(bool force,
+ 
+ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+     if (block.buffer != nullptr) {
++        remember_weight_layouts(block);
+         ggml_backend_buffer_free(block.buffer);
+         block.buffer = nullptr;
+     }
 diff --git a/src/model_manager.h b/src/model_manager.h
-index 6dab6e2..9d573f5 100644
+index 6dab6e2..96f9515 100644
 --- a/src/model_manager.h
 +++ b/src/model_manager.h
-@@ -358,6 +358,7 @@ public:
-     bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) override;
+@@ -1,6 +1,7 @@
+ #ifndef __MODEL_MANAGER_H__
+ #define __MODEL_MANAGER_H__
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <deque>
+ #include <map>
+@@ -11,6 +12,7 @@
+ #include <vector>
+ 
+ #include "core/file_readahead.h"
++#include "core/overlapping_worker.h"
+ #include "core/serial_worker.h"
+ #include "device_residency_manager.h"
+ #include "model_component.h"
+@@ -71,6 +73,7 @@ private:
+         std::vector<TensorState*> states;
+         // The buffer's bytes in the device layout, kept once the block was evicted for the first time.
+         std::shared_ptr<uint8_t> host_copy;
++        bool copy_wanted = true;  // false: evict it without making one
+     };
+ 
+     // Evicted weights of which only the host copy is left; the buffer has given up its memory.
+@@ -101,7 +104,8 @@ private:
+         std::vector<ParamsStorageBlock*> blocks;
+         std::vector<ParkedCopy> copies;
+         size_t file_bytes = 0;
+-        bool keep_copy    = false;  // these weights will be loaded again
++        bool again        = false;  // these weights will be evicted and loaded again
++        bool keep_copy    = false;
+         // Results, valid once the job has run.
+         bool success     = false;
+         double fill_ms   = 0.0;
+@@ -137,12 +141,13 @@ private:
+     sd::FileReadahead file_readahead_;
+     sd::FileReadahead idle_readahead_;  // for components that are not in use yet
+     std::deque<std::unique_ptr<BackgroundLoad>> background_loads_;  // in the order they run in
+-    sd::SerialWorker loader_thread_;
++    sd::OverlappingWorker loader_thread_;
+     sd::SerialWorker allocator_thread_;
+     ModelComponent last_run_component_ = ModelComponent::Count;       // see begin_last_run()
+     std::vector<std::vector<TensorState*>> next_model_parts_;         // still to be loaded, last part first
+     size_t next_model_part_bytes_ = 32 * 1024 * 1024;
+     bool another_run_follows_     = false;
++    std::atomic<size_t> streamed_bytes_{0};  // loaded again in every run
+     std::map<ggml_backend_t, ggml_backend_buffer_type_t> split_buffer_types_;
+     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
+     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
+@@ -188,7 +193,8 @@ private:
+     bool can_mmap_storage(const TensorState& state) const;
+     bool alloc_params_buffers(const std::vector<TensorState*>& states,
+                               std::vector<ParamsStorageBlock*>& created_storage_blocks);
+-    bool load_tensors(const std::vector<TensorState*>& states, bool log_progress = true, bool uncached = false);
++    bool load_tensors(const std::vector<TensorState*>& states, bool log_progress = true, bool uncached = false,
++                      const std::function<void()>& on_almost_all_started = {});
+     void map_lookup_params(std::vector<TensorState*>& states);
+     static std::vector<std::pair<std::vector<TensorState*>, size_t>> split_into_buffers(
+         ggml_backend_buffer_type_t params_buft,
+@@ -218,6 +224,7 @@ private:
+                                        const std::unordered_set<TensorState*>* target_states = nullptr,
+                                        bool may_park                                         = false);
+     bool copy_block_to_ram(ParamsStorageBlock& block);
++    static void remember_weight_layouts(const ParamsStorageBlock& block);
+     bool park_params_storage_block(ParamsStorageBlock& block);
+     void unpark_params(const std::vector<TensorState*>& states);
+     void take_parked_blocks(const std::vector<TensorState*>& states,
+@@ -230,7 +237,7 @@ private:
+                !is_optional_missing_tensor(state.name);
+     }
+     size_t missing_bytes(const std::vector<TensorState*>& states) const { return compute_backend_alloc_size(states, true); }
+-    bool start_background_load(const std::vector<std::vector<TensorState*>>& groups, bool keep_copy);
++    bool start_background_load(const std::vector<std::vector<TensorState*>>& groups, bool again, bool keep_copy);
+     // Wait for background loads: up to this one, those that fill these weights, or all.
+     void finish_background_loads(uint64_t last_ticket) const;
+     void finish_background_loads_of(const std::vector<TensorState*>& states) const;
+@@ -355,15 +362,21 @@ public:
+     // Read weights of components that will be used later into the page cache, in this order; replaces the
+     // previous request, so an empty list stops it. `needed_soon` skips the check for enough free RAM.
+     void readahead_components(const std::vector<ModelComponent>& components, bool needed_soon = false);
+-    bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) override;
++    bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool again, bool keep_copy) override;
      void reserve_params_memory(const std::vector<ggml_tensor*>& tensors) override;
      bool background_loader_busy() const override;
++    void set_streamed_bytes(size_t bytes) override { streamed_bytes_ = bytes; }
++    bool page_cache_helps() const override;
 +    void wait_for_background_loads() const override { finish_background_load(); }
      bool load_next_model_part(const DeviceMemoryRequest& request) override;
      void release_used_params(const std::vector<ggml_tensor*>& tensors) override;
      bool another_run_follows() const override { return another_run_follows_; }
+     std::pair<size_t, size_t> weight_capacity(const DeviceMemoryRequest& request,
+                                               const std::vector<ggml_tensor*>& tensors) const override;
+     bool all_loaded(const std::vector<ggml_tensor*>& tensors) const override;
++    bool all_ready(const std::vector<ggml_tensor*>& tensors) const override;
++    bool all_copied(const std::vector<ggml_tensor*>& tensors) const override;
++    size_t room_for_copies() const override;
+     std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> missing_buffers(const std::vector<ggml_tensor*>& tensors) const override;
+     bool try_make_room(const DeviceMemoryRequest& request,
+                        const std::vector<ggml_tensor*>& required,
+diff --git a/src/model_manager_parking.cpp b/src/model_manager_parking.cpp
+index d06a8c7..b3bdee3 100644
+--- a/src/model_manager_parking.cpp
++++ b/src/model_manager_parking.cpp
+@@ -1,6 +1,7 @@
+ #include "model_manager.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -43,6 +44,8 @@ static size_t available_ram_bytes() {
+     return kib << 10;
+ }
+ 
++static std::atomic<size_t> host_copy_bytes{0};
++
+ using hexagon_buffer_fn = bool (*)(ggml_backend_buffer_t);
+ 
+ static void* hexagon_buffer_type_proc(ggml_backend_buffer_type_t buft, const char* name) {
+@@ -67,6 +70,19 @@ static void parallel_copy(uint8_t* dst, const uint8_t* src, size_t size) {
+     }
+ }
+ 
++void ModelManager::remember_weight_layouts(const ParamsStorageBlock& block) {
++    const auto remember = reinterpret_cast<void (*)(ggml_tensor*)>(
++        reinterpret_cast<void*>(hexagon_buffer_proc(block.buffer, "ggml_backend_hexagon_remember_weight")));
++    if (remember == nullptr) {
++        return;
++    }
++    for (const TensorState* state : block.states) {
++        if (state != nullptr && state->tensor != nullptr) {
++            remember(state->tensor);
++        }
++    }
++}
++
+ // Safe on the thread that has just filled the block.
+ bool ModelManager::copy_block_to_ram(ParamsStorageBlock& block) {
+     const size_t size = ggml_backend_buffer_get_size(block.buffer);
+@@ -82,10 +98,15 @@ bool ModelManager::copy_block_to_ram(ParamsStorageBlock& block) {
+         return false;
+     }
+     const int64_t start = ggml_time_us();
+-    std::shared_ptr<uint8_t> copy(new (std::nothrow) uint8_t[size], std::default_delete<uint8_t[]>());
+-    if (copy == nullptr) {
++    auto* bytes = new (std::nothrow) uint8_t[size];
++    if (bytes == nullptr) {
+         return false;
+     }
++    host_copy_bytes += size;
++    std::shared_ptr<uint8_t> copy(bytes, [size](uint8_t* data) {
++        delete[] data;
++        host_copy_bytes -= size;
++    });
+     parallel_copy(copy.get(), static_cast<const uint8_t*>(ggml_backend_buffer_get_base(block.buffer)), size);
+     block.host_copy = std::move(copy);
+     LOG_INFO("[timing] params: %zu tensors (%zu MiB) copied to RAM in %.1f ms",
+@@ -108,8 +129,14 @@ bool ModelManager::park_params_storage_block(ParamsStorageBlock& block) {
+     if (park == nullptr) {
+         return false;
+     }
++    if (block.host_copy == nullptr && !block.copy_wanted) {
++        return false;
++    }
+     const size_t available = available_ram_bytes();
+-    if (available < parking_min_available_bytes()) {
++    // A copy that is there already is worth more than one that would have to be made: loading these weights
++    // from the file and copying them again needs the same memory.
++    const size_t enough = block.host_copy != nullptr ? parking_min_available_bytes() / 4 * 3 : parking_min_available_bytes();
++    if (available < enough) {
+         LOG_INFO("[timing] params: not kept in RAM, only %zu MiB available", available >> 20);
+         if (available < parking_min_available_bytes() / 2) {
+             drop_parked_blocks();
+@@ -228,6 +255,13 @@ bool ModelManager::background_loader_busy() const {
+     return background_loads_.size() >= MAX_BACKGROUND_LOADS;
+ }
+ 
++// Every run reads what is streamed in the same order. If the page cache cannot hold all of it, the oldest
++// pages make room for new ones, and those are just the ones that are needed next: then it only costs copies
++// and memory. It gets at most half of what is still available after the copies in RAM were made.
++bool ModelManager::page_cache_helps() const {
++    return streamed_bytes_ <= host_copy_bytes + available_ram_bytes() / 2;
++}
++
+ void ModelManager::reserve_params_memory(const std::vector<ggml_tensor*>& tensors) {
+     // In a last run the weights go where the ones already used were.
+     if (!fast_stream_enabled() || enable_mmap_ || !loras_.empty() || last_run_component_ != ModelComponent::Count) {
+@@ -250,7 +284,7 @@ void ModelManager::reserve_params_memory(const std::vector<ggml_tensor*>& tensor
+     }
+ }
+ 
+-bool ModelManager::load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) {
++bool ModelManager::load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool again, bool keep_copy) {
+     if (!fast_stream_enabled() || enable_mmap_ || !loras_.empty()) {
+         return false;
+     }
+@@ -270,7 +304,7 @@ bool ModelManager::load_params_in_background(const std::vector<std::vector<ggml_
+             }
+         }
+     }
+-    return start_background_load(groups, keep_copy);
++    return start_background_load(groups, again, keep_copy);
+ }
+ 
+ bool ModelManager::load_next_model_part(const DeviceMemoryRequest& request) {
+@@ -283,12 +317,13 @@ bool ModelManager::load_next_model_part(const DeviceMemoryRequest& request) {
+         return false;
+     }
+     next_model_parts_.pop_back();
+-    return start_background_load({part}, false);
++    return start_background_load({part}, false, false);
+ }
+ 
+ // Memory is allocated and freed on the calling thread only, which is also the one that uses the device.
+-bool ModelManager::start_background_load(const std::vector<std::vector<TensorState*>>& groups, bool keep_copy) {
++bool ModelManager::start_background_load(const std::vector<std::vector<TensorState*>>& groups, bool again, bool keep_copy) {
+     auto load       = std::make_unique<BackgroundLoad>();
++    load->again     = again;
+     load->keep_copy = keep_copy;
+     for (const auto& group : groups) {
+         load->states.insert(load->states.end(), group.begin(), group.end());
+@@ -320,18 +355,28 @@ bool ModelManager::start_background_load(const std::vector<std::vector<TensorSta
+         load->file_states.insert(load->file_states.end(), file_states.begin(), file_states.end());
+     }
+     load->file_bytes = compute_backend_alloc_size(load->file_states, false);
++    for (ParamsStorageBlock* block : load->blocks) {
++        block->copy_wanted = keep_copy || !again;
++    }
+ 
+     BackgroundLoad* job = load.get();
+-    load->ticket        = loader_thread_.submit([this, job] {
++    load->ticket        = loader_thread_.submit([this, job](const std::function<void()>& let_next_start) {
+         const int64_t start = ggml_time_us();
+-        for (const auto& copy : job->copies) {
+-            parallel_copy(copy.dst, copy.src.get(), copy.size);
+-            job->ram_bytes += copy.size;
++        if (job->file_states.empty()) {
++            let_next_start();
+         }
+-        // The page cache only has to keep what will be read again: weights that are needed again and do not
+-        // get a copy in RAM. No progress reports, they belong to the thread that runs the model.
++        std::thread copying([job] {
++            for (const auto& copy : job->copies) {
++                parallel_copy(copy.dst, copy.src.get(), copy.size);
++                job->ram_bytes += copy.size;
++            }
++        });
++        // The page cache only has to keep what will be read from it again. No progress reports, they belong to
++        // the thread that runs the model.
+         const bool copy = job->keep_copy && available_ram_bytes() >= parking_min_available_bytes() + job->file_bytes;
+-        job->success    = job->file_states.empty() || load_tensors(job->file_states, false, copy || !job->keep_copy);
++        job->success    = job->file_states.empty() ||
++                       load_tensors(job->file_states, false, copy || !job->again || !page_cache_helps(), let_next_start);
++        copying.join();
+         job->fill_ms    = (ggml_time_us() - start) / 1000.0;
+         for (size_t i = 0; job->success && copy && i < job->blocks.size(); ++i) {
+             copy_block_to_ram(*job->blocks[i]);
+@@ -404,6 +449,44 @@ bool ModelManager::all_loaded(const std::vector<ggml_tensor*>& tensors) const {
+     });
+ }
+ 
++bool ModelManager::all_ready(const std::vector<ggml_tensor*>& tensors) const {
++    return std::all_of(tensors.begin(), tensors.end(), [&](const ggml_tensor* tensor) {
++        const auto entry = tensor_states_by_tensor_.find(tensor);
++        if (entry == tensor_states_by_tensor_.end()) {
++            return true;
++        }
++        const TensorState& state = *entry->second;
++        return state.background_ticket != 0 ? loader_thread_.finished(state.background_ticket) : !is_missing(state);
++    });
++}
++
++bool ModelManager::all_copied(const std::vector<ggml_tensor*>& tensors) const {
++    std::unordered_set<const ggml_tensor*> missing(tensors.begin(), tensors.end());
++    for (const auto& block : parked_blocks_) {
++        for (const auto& entry : block.tensors) {
++            missing.erase(entry.state->tensor);
++        }
++    }
++    for (const auto& block : params_storage_blocks_) {
++        // While the loader fills a block, its copy belongs to the loader.
++        const bool loading = std::any_of(block->states.begin(), block->states.end(), [](const TensorState* state) {
++            return state != nullptr && state->background_ticket != 0;
++        });
++        if (loading || block->host_copy == nullptr) {
++            continue;
++        }
++        for (const TensorState* state : block->states) {
++            missing.erase(state->tensor);
++        }
++    }
++    return missing.empty();
++}
++
++size_t ModelManager::room_for_copies() const {
++    const size_t available = available_ram_bytes();
++    return available > parking_min_available_bytes() ? available - parking_min_available_bytes() : 0;
++}
++
+ std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> ModelManager::missing_buffers(const std::vector<ggml_tensor*>& tensors) const {
+     std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> buffers;
+     std::vector<TensorState*> states;
 diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
 index 59fe9be..c5b87bc 100644
 --- a/src/name_conversion.cpp
@@ -2012,18 +4143,36 @@ index 7398ee4..66059a8 100644
              return false;
          }
 diff --git a/src/pipeline/request.cpp b/src/pipeline/request.cpp
-index 49190fa..d368053 100644
+index 49190fa..70c414b 100644
 --- a/src/pipeline/request.cpp
 +++ b/src/pipeline/request.cpp
-@@ -382,6 +382,11 @@ namespace sd::pipeline {
+@@ -1,6 +1,7 @@
+ #include "request.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdlib>
+ #include <ctime>
+@@ -382,6 +383,21 @@ namespace sd::pipeline {
                  high_noise_sample_steps = total_steps - sample_steps;
                  LOG_WARN("total_steps != custom_sigmas_count - 1, set high_noise_sample_steps to %d", high_noise_sample_steps);
              }
-+        } else if (sd->version == VERSION_MINIMAX_H3_IMAGE && total_steps == 6) {
-+            // The steps that the model has been distilled to; its output layer has a part for each.
-+            sigmas = {1.f, 0.9675236940383911f, 0.8875485062599182f, 0.75f, 0.5327739119529724f, 0.23200887441635132f, 0.f};
-+        } else if (sd->version == VERSION_MINIMAX_H3_IMAGE && total_steps == 2) {
-+            sigmas = {1.f, 0.923f, 0.f};
++        } else if (sd->version == VERSION_MINIMAX_H3_IMAGE && total_steps > 0 &&
++                   resolve_scheduler(sd, sample_params->scheduler, sample_method) == DISCRETE_SCHEDULER) {
++            // The 6 steps that the model has been distilled to. Its output layer has a part for each of them, so that one
++            // step can take several at once: these are the ones that fewer steps start at, chosen by comparing pictures.
++            // More steps follow the same curve. (The scheduler itself would end with two zeros and divide by zero.)
++            constexpr std::array<float, 7> grid = {1.f, 0.9675236940383911f, 0.8875485062599182f, 0.75f, 0.5327739119529724f, 0.23200887441635132f, 0.f};
++            constexpr int fewer[5][5]           = {{0}, {0, 3}, {0, 2, 4}, {0, 1, 3, 5}, {0, 1, 2, 4, 5}};
++            sigmas.clear();
++            for (int i = 0; i < total_steps; ++i) {
++                const int position = total_steps < 6 ? fewer[total_steps - 1][i] * total_steps : i * 6;
++                const int index    = position / total_steps;
++                const float part   = static_cast<float>(position % total_steps) / total_steps;
++                sigmas.push_back(grid[index] + part * (grid[index + 1] - grid[index]));
++            }
++            sigmas.push_back(0.f);
          } else {
              scheduler_t scheduler = resolve_scheduler(sd,
                                                        sample_params->scheduler,
@@ -2063,3 +4212,160 @@ index 723061f..3bed202 100644
  struct FluxFlowDenoiser : public DiscreteFlowDenoiser {
      FluxFlowDenoiser() = default;
  
+diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
+index f0a9dbc..47e37b8 100644
+--- a/src/runtime/tiling.cpp
++++ b/src/runtime/tiling.cpp
+@@ -149,6 +149,31 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+                                    bool circular_y,
+                                    const TileProcessCallback& on_processing,
+                                    bool silent) {
++    auto on_tiles = [&](const std::vector<sd::Tensor<float>>& tiles) -> std::vector<sd::Tensor<float>> {
++        auto result = on_processing(tiles.front());
++        if (result.empty()) {
++            return {};
++        }
++        std::vector<sd::Tensor<float>> results;
++        results.push_back(std::move(result));
++        return results;
++    };
++    return process_tiles_2d(input, output_width, output_height, scale, p_tile_size_x, p_tile_size_y, tile_overlap_factor,
++                            circular_x, circular_y, TilesProcessCallback(on_tiles), 1, silent);
++}
++
++sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
++                                   int output_width,
++                                   int output_height,
++                                   int scale,
++                                   int p_tile_size_x,
++                                   int p_tile_size_y,
++                                   float tile_overlap_factor,
++                                   bool circular_x,
++                                   bool circular_y,
++                                   const TilesProcessCallback& on_processing,
++                                   int tiles_at_once,
++                                   bool silent) {
+     sd::Tensor<float> output;
+     int input_width  = static_cast<int>(input.shape()[0]);
+     int input_height = static_cast<int>(input.shape()[1]);
+@@ -192,6 +217,16 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+         input_tile_size_y *= scale;
+     }
+ 
++    const int overlap_x_out = decode ? tile_overlap_x * scale : tile_overlap_x;
++    const int overlap_y_out = decode ? tile_overlap_y * scale : tile_overlap_y;
++    struct TilePlace {
++        int x;
++        int y;
++        int dx;
++        int dy;
++    };
++    std::vector<TilePlace> places;
++
+     int num_tiles   = num_tiles_x * num_tiles_y;
+     int tile_count  = 1;
+     bool last_y     = false;
+@@ -226,20 +261,26 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+                 last_x = true;
+             }
+ 
+-            int x_in  = decode ? x : scale * x;
+-            int y_in  = decode ? y : scale * y;
+-            int x_out = decode ? x * scale : x;
+-            int y_out = decode ? y * scale : y;
+-
+-            int overlap_x_out = decode ? tile_overlap_x * scale : tile_overlap_x;
+-            int overlap_y_out = decode ? tile_overlap_y * scale : tile_overlap_y;
++            places.push_back({x, y, dx, dy});
++        }
++        last_x = false;
++    }
+ 
+-            int64_t t1       = ggml_time_ms();
+-            auto input_tile  = sd_tensor_split_2d(input, input_tile_size_x, input_tile_size_y, x_in, y_in);
+-            auto output_tile = on_processing(input_tile);
+-            if (output_tile.empty()) {
+-                return {};
+-            }
++    for (size_t first = 0; first < places.size();) {
++        const size_t last = std::min(places.size(), first + static_cast<size_t>(std::max(tiles_at_once, 1)));
++        int64_t t1        = ggml_time_ms();
++        std::vector<sd::Tensor<float>> input_tiles;
++        for (size_t i = first; i < last; ++i) {
++            const int input_scale = decode ? 1 : scale;
++            input_tiles.push_back(sd_tensor_split_2d(input, input_tile_size_x, input_tile_size_y, places[i].x * input_scale, places[i].y * input_scale));
++        }
++        auto output_tiles = on_processing(input_tiles);
++        if (output_tiles.size() != input_tiles.size()) {
++            return {};
++        }
++        for (size_t i = first; i < last; ++i) {
++            const auto& output_tile = output_tiles[i - first];
++            const auto& place       = places[i];
+             GGML_ASSERT(output_tile.shape()[0] == output_tile_size_x && output_tile.shape()[1] == output_tile_size_y);
+             if (output.empty()) {
+                 std::vector<int64_t> output_shape = output_tile.shape();
+@@ -247,16 +288,16 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+                 output_shape[1]                   = output_height;
+                 output                            = sd::Tensor<float>::zeros(std::move(output_shape));
+             }
+-            sd_tensor_merge_2d(output_tile, &output, x_out, y_out, overlap_x_out, overlap_y_out, circular_x, circular_y, dx, dy);
+-
+-            if (!silent) {
+-                int64_t t2 = ggml_time_ms();
+-                last_time  = (t2 - t1) / 1000.0f;
+-                pretty_progress(tile_count, num_tiles, last_time);
+-            }
+-            tile_count++;
++            const int output_scale = decode ? scale : 1;
++            sd_tensor_merge_2d(output_tile, &output, place.x * output_scale, place.y * output_scale, overlap_x_out, overlap_y_out, circular_x, circular_y, place.dx, place.dy);
+         }
+-        last_x = false;
++        if (!silent) {
++            int64_t t2 = ggml_time_ms();
++            last_time  = (t2 - t1) / 1000.0f / (last - first);
++            pretty_progress(static_cast<int>(last), num_tiles, last_time);
++        }
++        first      = last;
++        tile_count = static_cast<int>(last) + 1;
+     }
+     if (!silent && tile_count < num_tiles) {
+         pretty_progress(num_tiles, num_tiles, last_time);
+diff --git a/src/runtime/tiling.h b/src/runtime/tiling.h
+index a832a64..dd57f8f 100644
+--- a/src/runtime/tiling.h
++++ b/src/runtime/tiling.h
+@@ -2,11 +2,15 @@
+ #define __SD_RUNTIME_TILING_H__
+ 
+ #include <functional>
++#include <vector>
+ 
+ #include "core/tensor.hpp"
+ 
+ using TileProcessCallback = std::function<sd::Tensor<float>(const sd::Tensor<float>&)>;
+ 
++// Several tiles of the same size at once; as many results in the same order, or none if it failed.
++using TilesProcessCallback = std::function<std::vector<sd::Tensor<float>>(const std::vector<sd::Tensor<float>>&)>;
++
+ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+                                    int output_width,
+                                    int output_height,
+@@ -19,4 +23,17 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+                                    const TileProcessCallback& on_processing,
+                                    bool silent = false);
+ 
++sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
++                                   int output_width,
++                                   int output_height,
++                                   int scale,
++                                   int p_tile_size_x,
++                                   int p_tile_size_y,
++                                   float tile_overlap_factor,
++                                   bool circular_x,
++                                   bool circular_y,
++                                   const TilesProcessCallback& on_processing,
++                                   int tiles_at_once,
++                                   bool silent = false);
++
+ #endif  // __SD_RUNTIME_TILING_H__

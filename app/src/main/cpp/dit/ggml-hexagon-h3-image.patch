@@ -1,5 +1,5 @@
 diff --git a/include/ggml.h b/include/ggml.h
-index 70f303f..d106ff5 100644
+index 70f303f..e97c5d4 100644
 --- a/include/ggml.h
 +++ b/include/ggml.h
 @@ -1444,6 +1444,10 @@ extern "C" {
@@ -59,11 +59,267 @@ index 70f303f..d106ff5 100644
      // a: q, k and v as the result of ggml_mul_mat_convrot_planes() or side by side from a single ggml_mul_mat_convrot(),
      // with heads of 128 columns. Applies ggml_qknorm_rope_ext() without rotate_half to q and k. The result [n, rows, 3]
      // is F16 in a layout for ggml_flash_attn_convrot(), the only op that can use it.
+@@ -2505,6 +2526,20 @@ extern "C" {
+             int                   d0,
+             int                   d1);
+ 
++    // The same for a kernel of 3x3 with a border that mirrors `b`: of one on all sides, or with a stride of 2, of one on
++    // the right and at the bottom. The size of `b` must be a multiple of the stride.
++    GGML_API struct ggml_tensor * ggml_conv_3d_causal_reflect(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * b,
++            struct ggml_tensor  * bias,
++            int                   channels,
++            int                   stride);
++
++    // Promises that `a` is never used for more than single frames, so that a backend may keep only the last temporal
++    // slice of it.
++    GGML_API void ggml_conv_3d_causal_set_single_frame_only(struct ggml_tensor * conv, bool only);
++
+     enum ggml_op_pool {
+         GGML_OP_POOL_MAX,
+         GGML_OP_POOL_AVG,
 diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
-index 8a5d705..134001f 100644
+index 8a5d705..e21e245 100644
 --- a/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/src/ggml-hexagon/ggml-hexagon.cpp
-@@ -6614,6 +6614,9 @@ static bool ggml_hexagon_supported_qknorm_rope(const struct ggml_tensor * op) {
+@@ -108,6 +108,7 @@ static int opt_opbatch  = 1280; // max number of ops in a batch
+ static int opt_opqueue  = 32;   // max number of pending batches
+ static int opt_optrace  = 0;    // trace buffer size per thread (0 means default)
+ static int opt_oppoll   = 0;    // polling for batch completions
++static int opt_oplimit  = 120;  // seconds without any response after which the DSP counts as lost (0 = wait forever)
+ static int opt_opfusion = 1;    // enable/disable op fusion
+ 
+ enum ggml_hexagon_fusion_flags {
+@@ -813,18 +814,14 @@ struct ggml_hexagon_shared_buffer {
+ 
+     // The caller has dropped the clones of this buffer in other sessions.
+     void free_or_keep() {
+-        if (this->mem && this->mapped && reusable(size()) && this->mem.use_count() == 1 && !sess->lost) {
++        if (this->mem && this->mapped && reusable(size()) && size() <= MAX_KEPT_SIZE && this->mem.use_count() == 1 && !sess->lost) {
++            // The oldest ones make room: they were not needed again since.
++            sess->release_free_blocks(MAX_KEPT_SIZE - size());
+             std::lock_guard<std::mutex> lock(sess->free_blocks_mutex);
+-            size_t kept = size();
+-            for (const auto & block : sess->free_blocks) {
+-                kept += block->size;
+-            }
+-            if (kept <= MAX_KEPT_SIZE) {
+-                sess->free_blocks.push_back(std::move(this->mem));
+-                this->mem    = nullptr;
+-                this->mapped = false;
+-                return;
+-            }
++            sess->free_blocks.push_back(std::move(this->mem));
++            this->mem    = nullptr;
++            this->mapped = false;
++            return;
+         }
+         free();
+     }
+@@ -838,7 +835,7 @@ struct ggml_hexagon_shared_buffer {
+     }
+ 
+     static constexpr size_t MIN_REUSABLE_SIZE = 1024 * 1024;
+-    static constexpr size_t MAX_KEPT_SIZE     = 192 * 1024 * 1024;  // one graph segment's weights and outputs
++    static constexpr size_t MAX_KEPT_SIZE     = 384 * 1024 * 1024;  // one graph segment's weights and large outputs
+ 
+     // Size adjustment inside the buffer class: 4K aligned data size + 4K guard page
+     static size_t total_size(size_t size) {
+@@ -978,7 +975,8 @@ void ggml_hexagon_session::reserve_block(size_t size) {
+ std::shared_ptr<ggml_hexagon_rpcmem_block> ggml_hexagon_session::take_spare_block(size_t size) {
+     std::lock_guard<std::mutex> lock(free_blocks_mutex);
+     for (auto it = spare_blocks.begin(); it != spare_blocks.end(); ++it) {
+-        if ((*it)->size == size) {
++        // Blocks of one graph segment can differ a little from those of the others.
++        if ((*it)->size >= size && (*it)->size - size <= size / 16) {
+             auto block = std::move(*it);
+             spare_blocks.erase(it);
+             return block;
+@@ -1034,6 +1032,26 @@ static void * ggml_backend_hexagon_buffer_get_base(ggml_backend_buffer_t buffer)
+     return sbuf->base();
+ }
+ 
++// The entries are found by address: make sure that it is not another tensor by now.
++static bool conv2d_weight_matches(const ggml_tensor * tensor, const std::pair<uint32_t, uint32_t> & channels) {
++    return tensor->type == GGML_TYPE_F16 && (tensor->ne[2] == 1 || tensor->ne[2] == 3) &&
++           tensor->ne[3] == (int64_t) channels.first * channels.second;
++}
++
++// The layout of a convolution weight is chosen when a graph with it is checked while it has no memory. Call
++// this before the buffer of a weight that will be allocated again is freed, or it comes back in the plain
++// layout, which is correct but more than 20 times slower.
++static void ggml_backend_hexagon_remember_weight(ggml_tensor * tensor) {
++    if (!tensor->buffer || tensor->buffer->iface.free_buffer != ggml_backend_hexagon_buffer_free_buffer || !tensor->extra) {
++        return;
++    }
++    auto extra = static_cast<const ggml_hexagon_tensor_extra *>(tensor->extra);
++    if (extra->flags & GGML_HEXAGON_TENSOR_CONV2D) {
++        auto sess = static_cast<ggml_hexagon_shared_buffer *>(tensor->buffer->context)->sess;
++        sess->conv2d_weights[tensor] = { extra->conv_ic, extra->conv_oc };
++    }
++}
++
+ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+     auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
+     auto sess = sbuf->sess;
+@@ -1046,7 +1064,7 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+ 
+     tensor->extra = extra;
+     auto conv = sess->conv2d_weights.find(tensor);
+-    if (conv != sess->conv2d_weights.end()) {
++    if (conv != sess->conv2d_weights.end() && conv2d_weight_matches(tensor, conv->second)) {
+         extra->flags |= GGML_HEXAGON_TENSOR_CONV2D;
+         extra->conv_ic = conv->second.first;
+         extra->conv_oc = conv->second.second;
+@@ -1741,14 +1759,15 @@ static bool ggml_hexagon_is_conv2d_hmx_weight(const ggml_tensor * tensor) {
+            tensor->ne[2] % 32 == 0;
+ }
+ 
++// Of a kernel with kd temporal slices, only the last one is kept.
+ static void repack_conv2d_f16_hmx_data(
+         void * dst_data, const void * data,
+-        uint32_t kw, uint32_t kh, uint32_t ic, uint32_t oc) {
++        uint32_t kw, uint32_t kh, uint32_t ic, uint32_t oc, uint32_t kd = 1) {
+     const uint32_t ic_padded = hex_round_up(ic, 32);
+     const uint32_t ic_blocks = ic_padded / 32;
+     const uint32_t k_tiles = kh * kw * ic_blocks;
+     const uint32_t oc_padded = hex_round_up(oc, 32);
+-    const ggml_fp16_t * src = (const ggml_fp16_t *) data;
++    const ggml_fp16_t * src = (const ggml_fp16_t *) data + (size_t) (kd - 1) * kh * kw;
+     ggml_fp16_t * dst = (ggml_fp16_t *) dst_data;
+     memset(dst, 0, (size_t) kh * kw * ic_padded * oc_padded * sizeof(*dst));
+ 
+@@ -1762,7 +1781,7 @@ static void repack_conv2d_f16_hmx_data(
+                     const uint32_t kr = c % 32;
+                     const size_t tile = ((size_t) nt * k_tiles + kt) * HTP_CONV2D_TILE_BYTES / sizeof(*dst);
+                     const size_t tiled_index = tile + (nr / 2) * 64 + kr * 2 + (nr & 1);
+-                    const size_t source_index = x + (size_t) kw * (y + (size_t) kh * (c + (size_t) ic * o));
++                    const size_t source_index = x + (size_t) kw * (y + (size_t) kh * kd * (c + (size_t) ic * o));
+                     dst[tiled_index] = src[source_index];
+                 }
+             }
+@@ -1942,12 +1961,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
+ 
+     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+         (extra->flags & GGML_HEXAGON_TENSOR_CONV2D)) {
+-        GGML_ASSERT(tensor->type == GGML_TYPE_F16 && tensor->ne[2] == 1 &&
++        GGML_ASSERT(tensor->type == GGML_TYPE_F16 &&
+                     tensor->ne[3] == (int64_t) extra->conv_ic * extra->conv_oc);
+         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
+         repack_conv2d_f16_hmx_data(tensor->data, data,
+             (uint32_t) tensor->ne[0], (uint32_t) tensor->ne[1],
+-            extra->conv_ic, extra->conv_oc);
++            extra->conv_ic, extra->conv_oc, (uint32_t) tensor->ne[2]);
+         return;
+     }
+ 
+@@ -2056,6 +2075,7 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
+ 
+     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+         (extra->flags & GGML_HEXAGON_TENSOR_CONV2D)) {
++        // The other slices of a longer kernel are not there any more (GGML_OP_CONV_3D_CAUSAL, single frames only).
+         GGML_ASSERT(tensor->type == GGML_TYPE_F16 && tensor->ne[2] == 1 &&
+                     tensor->ne[3] == (int64_t) extra->conv_ic * extra->conv_oc);
+         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
+@@ -2423,7 +2443,7 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
+         }
+     } else {
+         const auto conv = sess->conv2d_weights.find(t);
+-        if (conv != sess->conv2d_weights.end()) {
++        if (conv != sess->conv2d_weights.end() && conv2d_weight_matches(t, conv->second)) {
+             conv_ic = conv->second.first;
+             conv_oc = conv->second.second;
+         }
+@@ -3813,6 +3833,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
+         return;
+     }
+ 
++    // Counted in waits and not with a clock, so that time in which this process was frozen does not count.
++    uint64_t waited_us = 0;
++
+     while (this->batch_rsp_seq < this->batch_req_seq) {
+         struct htp_opbatch_rsp rsp;
+         uint32_t               rsp_size;
+@@ -3826,7 +3849,11 @@ void ggml_hexagon_session::flush_pending(bool all) {
+ 
+         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
+-            continue;
++            waited_us += err == AEE_EEXPIRED ? timeo : 0;
++            if (opt_oplimit <= 0 || waited_us < (uint64_t) opt_oplimit * 1000000) {
++                continue;
++            }
++            GGML_LOG_ERROR("ggml-hex: %s no response for %d seconds\n", this->c_name(), opt_oplimit);
+         }
+ 
+         if (err != 0) {
+@@ -3855,6 +3882,8 @@ void ggml_hexagon_session::flush_pending(bool all) {
+             }
+         }
+ 
++        waited_us = 0;
++
+         op_queue->pop(rsp, dbuf);
+ 
+         GGML_ASSERT(rsp.seq == this->batch_rsp_seq + 1);
+@@ -6331,8 +6360,9 @@ static bool ggml_hexagon_precompute_conv2d_params(
+     const uint32_t oc = causal3d ? (uint32_t) (op->src[0]->ne[3] / ic) :
+                                    (uint32_t) op->src[0]->ne[3];
+     const uint32_t ic_padded = causal3d ? (ic + 31u) & ~31u : ic;
+-    const uint32_t ow = (uint32_t) op->ne[0];
+-    const uint32_t oh = (uint32_t) op->ne[1];
++    const uint32_t stride = causal3d ? (uint32_t) ggml_get_op_params_i32(op, 0) : 1u;
++    const uint32_t ow = (uint32_t) op->ne[0] * stride;
++    const uint32_t oh = (uint32_t) op->ne[1] * stride;
+     const uint32_t input_element_size = (uint32_t) ggml_type_size(op->src[1]->type);
+     const uint32_t padded_ow =
+         (ow + HTP_CONV2D_TILE_W - 1u) & ~(HTP_CONV2D_TILE_W - 1u);
+@@ -6432,6 +6462,12 @@ static bool ggml_hexagon_precompute_conv2d_params(
+         if (op->op == GGML_OP_CONV_2D_BIAS || op->src[2] != nullptr) {
+             kparams->flags |= HTP_CONV2D_BIAS;
+         }
++        if (causal3d && ggml_get_op_params_i32(op, 8) != 0) {
++            kparams->flags |= HTP_CONV2D_REFLECT;
++        }
++        if (stride == 2) {
++            kparams->flags |= HTP_CONV2D_STRIDE2;
++        }
+         HEX_VERBOSE("ggml-hex: conv2d tile %ux%u (%u M tiles, %u/%u N tiles), VTCM %u/%zu bytes\n",
+                     kparams->tile_w, kparams->tile_h, kparams->m_tiles,
+                     kparams->n_tiles_per_block, kparams->n_tiles,
+@@ -6534,11 +6570,13 @@ static bool ggml_hexagon_supported_conv3d_causal(
+     const int32_t p1 = ggml_get_op_params_i32(op, 3);
+     const int32_t d0 = ggml_get_op_params_i32(op, 4);
+     const int32_t d1 = ggml_get_op_params_i32(op, 5);
++    const bool reflect = ggml_get_op_params_i32(op, 8) != 0;
+     if (!((kw == 1 && kh == 1) || (kw == 3 && kh == 3)) ||
+-        (kd != 1 && kd != 3) || s0 != 1 || s1 != 1 || d0 != 1 || d1 != 1 ||
+-        p0 != (kw - 1) / 2 || p1 != (kh - 1) / 2 || (ic & 1) != 0 ||
++        (kd != 1 && kd != 3) || s1 != s0 || d0 != 1 || d1 != 1 ||
++        !(s0 == 1 ? p0 == (kw - 1) / 2 && p1 == (kh - 1) / 2 :
++                    s0 == 2 && reflect && kw == 3 && p0 == 0 && p1 == 0 && op->type == GGML_TYPE_F32) ||
+         src->ne[2] != 1 || src->ne[3] != ic ||
+-        op->ne[0] != src->ne[0] || op->ne[1] != src->ne[1] ||
++        op->ne[0] * s0 != src->ne[0] || op->ne[1] * s0 != src->ne[1] ||
+         op->ne[2] != 1 || op->ne[3] != oc ||
+         (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                   ggml_nelements(bias) != oc))) {
+@@ -6546,9 +6584,9 @@ static bool ggml_hexagon_supported_conv3d_causal(
+     }
+ 
+     struct htp_conv2d_kernel_params kparams;
+-    const bool supported = ggml_hexagon_precompute_conv2d_params(sess, op, &kparams) &&
+-                           ic % kparams.activation_group_channels == 0;
+-    if (supported && kd == 1 && !weight->buffer) {
++    const bool supported = ggml_hexagon_precompute_conv2d_params(sess, op, &kparams);
++    const bool single_frame_only = ggml_get_op_params_i32(op, 7) != 0;
++    if (supported && (kd == 1 || single_frame_only) && !weight->buffer) {
+         sess->conv2d_weights[weight] = {
+             static_cast<uint32_t>(ic), static_cast<uint32_t>(oc)
+         };
+@@ -6614,6 +6652,9 @@ static bool ggml_hexagon_supported_qknorm_rope(const struct ggml_tensor * op) {
      }
  
      const int64_t head_dim = src->ne[0];
@@ -73,7 +329,7 @@ index 8a5d705..134001f 100644
      return head_dim > 0 && head_dim <= 256 && head_dim % 64 == 0 &&
             src->ne[1] > 0 && src->ne[2] > 0 && src->ne[3] > 0 &&
             ggml_nelements(weight) == head_dim &&
-@@ -6773,6 +6776,9 @@ static bool ggml_hexagon_supported_modulation(const struct ggml_tensor * op) {
+@@ -6773,6 +6814,9 @@ static bool ggml_hexagon_supported_modulation(const struct ggml_tensor * op) {
      } else {
          const ggml_tensor * scale1 = op->src[3];
          const ggml_tensor * shift1 = op->src[4];
@@ -83,7 +339,7 @@ index 8a5d705..134001f 100644
          if ((scale1 == nullptr) != (shift1 == nullptr)) {
              return false;
          }
-@@ -7896,7 +7902,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7896,7 +7940,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
              // the steps read these with aligned vectors
              const int flags = ggml_get_op_params_i32(op, 8);
              if (flags & GGML_CONVROT_NORM_MODULATE) {
@@ -92,6 +348,32 @@ index 8a5d705..134001f 100644
                      supp = supp && (!op->src[i] || (op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]) &&
                                                      ggml_nelements(op->src[i]) == op->src[1]->ne[0]));
                  }
+@@ -8359,6 +8403,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+     if (strcmp(name, "ggml_backend_hexagon_dev_get_vmem") == 0) {
+         return (void *) ggml_backend_hexagon_dev_get_vmem;
+     }
++    if (strcmp(name, "ggml_backend_hexagon_remember_weight") == 0) {
++        return (void *) ggml_backend_hexagon_remember_weight;
++    }
+     if (strcmp(name, "ggml_backend_hexagon_buffer_park") == 0) {
+         return (void *) ggml_backend_hexagon_buffer_park;
+     }
+@@ -8525,6 +8572,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_opbatch  = getenv("GGML_HEXAGON_OPBATCH");
+     const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
+     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
++    const char * str_oplimit  = getenv("GGML_HEXAGON_OPLIMIT");
+     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
+     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
+     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
+@@ -8582,6 +8630,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
+     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * 256);
+     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : opt_oppoll;
++    opt_oplimit   = str_oplimit  ? atoi(str_oplimit)                      : opt_oplimit;
+     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
+     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
+     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
 diff --git a/src/ggml-hexagon/htp/concat-ops.c b/src/ggml-hexagon/htp/concat-ops.c
 index 280d376..3f29765 100644
 --- a/src/ggml-hexagon/htp/concat-ops.c
@@ -107,10 +389,26 @@ index 280d376..3f29765 100644
          }
          if (type_size == 4) {
 diff --git a/src/ggml-hexagon/htp/conv2d-ops.c b/src/ggml-hexagon/htp/conv2d-ops.c
-index 55a1cbb..35c5047 100644
+index 55a1cbb..b8e04d7 100644
 --- a/src/ggml-hexagon/htp/conv2d-ops.c
 +++ b/src/ggml-hexagon/htp/conv2d-ops.c
-@@ -101,6 +101,22 @@ static inline void conv2d_upscale2_row_f16(__fp16 * dst, const __fp16 * src,
+@@ -43,6 +43,7 @@ struct conv2d_prepare_state {
+     uint32_t kh;
+     uint32_t kw;
+     uint32_t ic_blocks;
++    uint32_t ic;
+     uint32_t n_groups;
+     uint32_t group_channels;
+     uint32_t k_tiles;
+@@ -56,6 +57,7 @@ struct conv2d_prepare_state {
+     bool upscale2;
+     bool direct_upscale2;
+     bool input_f16;
++    bool reflect;
+ };
+ 
+ static inline HVX_Vector conv2d_join_f16_halves(HVX_Vector lo, HVX_Vector hi) {
+@@ -101,6 +103,55 @@ static inline void conv2d_upscale2_row_f16(__fp16 * dst, const __fp16 * src,
      }
  }
  
@@ -130,10 +428,89 @@ index 55a1cbb..35c5047 100644
 +    asm volatile("" : "+v"(*a), "+v"(*b), "+v"(*c) :: "memory");
 +}
 +
++// The last group is not full if the number of channels is not a multiple of the group's.
++static inline uint32_t conv2d_channels_in_group(const struct conv2d_prepare_state * st, uint32_t group) {
++    return hex_smin(st->group_channels, st->ic - group * st->group_channels);
++}
++
++// Fills the first and last column and row of a group's input, where they lie outside of the image, with the ones
++// next to its edge. HVX only: the DMA has just written to the same place in VTCM.
++static void conv2d_mirror_border(const struct conv2d_prepare_state * st, uint32_t group, uint8_t * x) {
++    const uint32_t es         = st->input_f16 ? sizeof(__fp16) : sizeof(float);
++    const uint32_t row_bytes  = st->halo_w * es;
++    const uint32_t n_channels = conv2d_channels_in_group(st, group);
++    const uint32_t right      = st->dx + st->copy_w;
++    const uint32_t bottom     = st->dy + st->copy_h;
++    for (uint32_t c = 0; c < n_channels; ++c) {
++        uint8_t * plane = x + (size_t) c * st->halo_h * row_bytes;
++        for (uint32_t y = st->dy; y < bottom; ++y) {
++            uint8_t * row = plane + (size_t) y * row_bytes;
++            if (st->dx == 1) {
++                hvx_vec_store_u(row, es, hvx_vmemu(row + 2u * es));
++            }
++            if (right < st->halo_w && right >= 2u) {
++                hvx_vec_store_u(row + right * es, es, hvx_vmemu(row + (right - 2u) * es));
++            }
++        }
++        if (st->dy == 1) {
++            hvx_copy_uu(plane, plane + 2u * row_bytes, st->halo_w, es);
++        }
++        if (bottom < st->halo_h && bottom >= 2u) {
++            hvx_copy_uu(plane + (size_t) bottom * row_bytes, plane + (size_t) (bottom - 2u) * row_bytes, st->halo_w, es);
++        }
++    }
++}
++
  static void conv2d_push_halo_group(
          const struct conv2d_prepare_state * st,
          dma_queue * q,
-@@ -256,9 +272,16 @@ static void conv2d_prepare_upscale_group_direct(
+@@ -113,8 +164,12 @@ static void conv2d_push_halo_group(
+             memset(x, 0, st->group_channels * channel_elms * sizeof(__fp16));
+         }
+         const uint32_t channel_first = group * st->group_channels;
++        const uint32_t n_channels = conv2d_channels_in_group(st, group);
++        if (n_channels < st->group_channels && !st->clear) {
++            memset(x + n_channels * channel_elms, 0, (st->group_channels - n_channels) * channel_elms * sizeof(__fp16));
++        }
+         if (st->upscale2) {
+-            for (uint32_t c = 0; c < st->group_channels; ++c) {
++            for (uint32_t c = 0; c < n_channels; ++c) {
+                 __fp16 * d = x + ((size_t) c * st->halo_h + st->dy) * st->halo_w + st->dx;
+                 const __fp16 * channel = (const __fp16 *) st->src +
+                     (size_t) (channel_first + c) * st->src_h * st->src_w;
+@@ -127,7 +182,7 @@ static void conv2d_push_halo_group(
+             }
+             return;
+         }
+-        for (uint32_t c = 0; c < st->group_channels; ++c) {
++        for (uint32_t c = 0; c < n_channels; ++c) {
+             __fp16 * d = x + ((size_t) c * st->halo_h + st->dy) * st->halo_w + st->dx;
+             const __fp16 * s = (const __fp16 *) st->src +
+                 ((size_t) (channel_first + c) * st->ih + st->sy_begin) * st->iw +
+@@ -145,8 +200,12 @@ static void conv2d_push_halo_group(
+         memset(x, 0, st->group_channels * channel_elms * sizeof(float));
+     }
+     const uint32_t channel_first = group * st->group_channels;
++    const uint32_t n_channels = conv2d_channels_in_group(st, group);
++    if (n_channels < st->group_channels && !st->clear) {
++        memset(x + n_channels * channel_elms, 0, (st->group_channels - n_channels) * channel_elms * sizeof(float));
++    }
+     if (st->upscale2) {
+-        for (uint32_t c = 0; c < st->group_channels; ++c) {
++        for (uint32_t c = 0; c < n_channels; ++c) {
+             float * d = x + ((size_t) c * st->halo_h + st->dy) * st->halo_w + st->dx;
+             const float * channel = st->src +
+                 (size_t) (channel_first + c) * st->src_h * st->src_w;
+@@ -159,7 +218,7 @@ static void conv2d_push_halo_group(
+         }
+         return;
+     }
+-    for (uint32_t c = 0; c < st->group_channels; ++c) {
++    for (uint32_t c = 0; c < n_channels; ++c) {
+         float * d = x + ((size_t) c * st->halo_h + st->dy) * st->halo_w + st->dx;
+         const float * s = st->src + ((size_t) (channel_first + c) * st->ih + st->sy_begin) * st->iw + st->sx_begin;
+         while (!dma_queue_push(q, dma_make_ptr(d, s),
+@@ -256,9 +315,16 @@ static void conv2d_prepare_upscale_group_direct(
      const uint32_t n_pairs = st->group_channels / 2;
      const uint32_t x_parity = (uint32_t) st->sx0 & 1u;
  
@@ -150,7 +527,7 @@ index 55a1cbb..35c5047 100644
          for (uint32_t sy = 0; sy < st->halo_h; ++sy) {
              const uint32_t iy = (uint32_t) (st->sy0 + (int32_t) sy) / 2u;
              const float * row0 = st->src + ((size_t) c0 * st->src_h + iy) * st->src_w;
-@@ -266,8 +289,9 @@ static void conv2d_prepare_upscale_group_direct(
+@@ -266,8 +332,9 @@ static void conv2d_prepare_upscale_group_direct(
              for (uint32_t tx = 0; tx < st->x_tiles; ++tx) {
                  const uint32_t logical_x = (uint32_t) st->sx0 + tx * HTP_CONV2D_TILE_W;
                  const uint32_t ix = logical_x / 2u;
@@ -162,7 +539,7 @@ index 55a1cbb..35c5047 100644
                  const HVX_VectorPair dup0 = Q6_W_vshuff_VVR(in0, in0, -4);
                  const HVX_VectorPair dup1 = Q6_W_vshuff_VVR(in1, in1, -4);
                  HVX_Vector x00 = conv2d_upscale2_shift(
-@@ -287,6 +311,7 @@ static void conv2d_prepare_upscale_group_direct(
+@@ -287,6 +354,7 @@ static void conv2d_prepare_upscale_group_direct(
                      hvx_vec_f32_to_f16_shuff(x00, x01),
                      hvx_vec_f32_to_f16_shuff(x10, x11),
                      hvx_vec_f32_to_f16_shuff(x20, x21));
@@ -170,7 +547,26 @@ index 55a1cbb..35c5047 100644
              }
          }
      }
-@@ -572,20 +597,39 @@ static inline struct conv2d_store_state conv2d_make_store_state(
+@@ -385,13 +453,17 @@ static void conv2d_prepare_activation_worker(unsigned int nth, unsigned int ith,
+ 
+     for (uint32_t group = group_first; group < group_last; ++group) {
+         if (!st->upscale2 && st->copy_w != 0 && st->copy_h != 0) {
+-            for (uint32_t c = 0; c < st->group_channels; ++c) {
++            const uint32_t n_channels = conv2d_channels_in_group(st, group);
++            for (uint32_t c = 0; c < n_channels; ++c) {
+                 dma_queue_pop(q);
+             }
+         }
+ 
+         uint8_t * x_ptr = x_slots + (size_t) ((group - group_first) & 1u) *
+                                    st->group_channels * channel_elms * element_size;
++        if (st->reflect && st->copy_w != 0 && st->copy_h != 0) {
++            conv2d_mirror_border(st, group, x_ptr);
++        }
+         if (st->input_f16) {
+             conv2d_pack_activation_group_f16(st, group, (__fp16 *) x_ptr);
+         } else {
+@@ -572,20 +644,39 @@ static inline struct conv2d_store_state conv2d_make_store_state(
      };
  }
  
@@ -217,7 +613,58 @@ index 55a1cbb..35c5047 100644
  }
  
  static void conv2d_store_output_f16_worker(unsigned int nth, unsigned int ith, void * data) {
-@@ -706,7 +750,20 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+@@ -661,8 +752,50 @@ static void conv2d_store_output_f16_worker(unsigned int nth, unsigned int ith, v
+     }
+ }
+ 
++// Every other row and column. The positions of the tile count before that, ow and oh are the output's size.
++static void conv2d_store_output_stride2_worker(struct conv2d_store_state * st) {
++    const uint32_t n_pairs = (st->oc + 1u) / 2u;
++    const size_t plane = (size_t) st->oh * st->ow;
++    for (;;) {
++        const uint32_t pair = atomic_fetch_add_explicit(st->next_pair, 1u, memory_order_relaxed);
++        if (pair >= n_pairs) {
++            break;
++        }
++        const uint32_t channel = pair * 2u;
++        const uint32_t nt = channel / 32u;
++        const uint32_t rp = (channel % 32u) / 2u;
++        const bool two = channel + 1u < st->oc;
++        const bool has_bias = (st->flags & HTP_CONV2D_BIAS) != 0;
++        const HVX_Vector bias0 = hvx_vec_splat_f32(has_bias ? st->bias[channel] : 0.0f);
++        const HVX_Vector bias1 = hvx_vec_splat_f32(has_bias && two ? st->bias[channel + 1u] : 0.0f);
++        for (uint32_t oy = st->y0 & 1u; oy < st->tile_h; oy += 2u) {
++            float * dst = st->dst + (channel * (size_t) st->oh + (st->y0 + oy) / 2u) * st->ow + st->x0 / 2u;
++            for (uint32_t tx = 0; tx < st->x_tiles; ++tx) {
++                const uint32_t count = (hex_smin(st->valid_w - tx * HTP_CONV2D_TILE_W, HTP_CONV2D_TILE_W) + 1u) / 2u;
++                HVX_Vector t = ((const HVX_Vector *)
++                    (st->c + ((size_t) nt * st->m_tiles + oy * st->x_tiles + tx) * HTP_MM_HMX_TILE_N_ELMS))[rp];
++                asm volatile("" : "+v"(t) :: "memory");
++                const HVX_VectorPair rows = hvx_vec_f16_to_f32_shuff(t);
++                HVX_Vector row0 = hvx_vec_add_f32_f32(Q6_V_lo_W(rows), bias0);
++                HVX_Vector row1 = hvx_vec_add_f32_f32(Q6_V_hi_W(rows), bias1);
++                row0 = Q6_V_lo_W(Q6_W_vdeal_VVR(row0, row0, -4));
++                row1 = Q6_V_lo_W(Q6_W_vdeal_VVR(row1, row1, -4));
++                conv2d_fence_2(&row0, &row1);
++                hvx_vec_store_u(dst + tx * (HTP_CONV2D_TILE_W / 2u), count * sizeof(float), row0);
++                if (two) {
++                    hvx_vec_store_u(dst + plane + tx * (HTP_CONV2D_TILE_W / 2u), count * sizeof(float), row1);
++                }
++            }
++        }
++    }
++}
++
+ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void * data) {
+     struct conv2d_store_state * st = (struct conv2d_store_state *) data;
++    if (st->flags & HTP_CONV2D_STRIDE2) {
++        conv2d_store_output_stride2_worker(st);
++        return;
++    }
+     if (st->output_f16) {
+         conv2d_store_output_f16_worker(nth, ith, data);
+         return;
+@@ -706,7 +839,20 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
                                  st->ow * sizeof(float), rows);
                  }
              }
@@ -238,7 +685,7 @@ index 55a1cbb..35c5047 100644
                  if (residual0 && (oy & 3u) == 0 && oy + 4u < st->tile_h) {
                      const uint32_t rows = hex_smin(st->tile_h - oy - 4u, 4u);
                      hex_l2fetch(residual0 + (size_t) (oy + 4u) * st->ow,
-@@ -721,40 +778,44 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+@@ -721,40 +867,44 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
                          st->valid_w - tx * HTP_CONV2D_TILE_W,
                          HTP_CONV2D_TILE_W);
                      const uint32_t mt = oy * st->x_tiles + tx;
@@ -272,7 +719,7 @@ index 55a1cbb..35c5047 100644
 +                        if (two) {
 +                            res1 = hvx_vmemu(st->residual + (dst1 - st->dst));
 +                        }
-                     }
++                    }
 +                    conv2d_fence_3(&t, &res0, &res1);
 +                    const HVX_VectorPair rows = hvx_vec_f16_to_f32_shuff(t);
 +                    HVX_Vector row0 = hvx_vec_add_f32_f32(Q6_V_lo_W(rows), bias0);
@@ -280,7 +727,7 @@ index 55a1cbb..35c5047 100644
 +                    if (dup_up_residual || direct_residual) {
 +                        row0 = hvx_vec_add_f32_f32(row0, res0);
 +                        row1 = hvx_vec_add_f32_f32(row1, res1);
-+                    }
+                     }
 +                    conv2d_fence_2(&row0, &row1);
 +
                      if (valid_count == HTP_CONV2D_TILE_W &&
@@ -305,6 +752,140 @@ index 55a1cbb..35c5047 100644
                          if (valid_count == HTP_CONV2D_TILE_W &&
                              ((uintptr_t) dst1 & 127u) == 0) {
                              Q6_vmem_QRIV_nt(all, (HVX_Vector *) dst1, row1);
+@@ -782,6 +932,8 @@ struct conv2d_hmx_job {
+     uint32_t kh;
+     uint32_t x_tiles;
+     uint32_t tile_h;
++    uint32_t row_first;
++    uint32_t row_step;
+     uint32_t ic_blocks;
+ };
+ 
+@@ -804,6 +956,8 @@ static inline struct conv2d_hmx_job conv2d_make_hmx_job(
+         .kh = kp->kh,
+         .x_tiles = tile->x_tiles,
+         .tile_h = tile->tile_h,
++        .row_first = (kp->flags & HTP_CONV2D_STRIDE2) ? tile->y0 & 1u : 0,
++        .row_step = (kp->flags & HTP_CONV2D_STRIDE2) ? 2u : 1u,
+         .ic_blocks = kp->ic_padded / 32u,
+     };
+ }
+@@ -838,7 +992,7 @@ static void conv2d_hmx_3x3(const struct conv2d_hmx_job * job) {
+ 
+     for (uint32_t r = 0; r < job->mt; ++r) {
+         const __fp16 * weight_row = job->a + r * weight_row_stride;
+-        for (uint32_t oy = 0; oy < job->tile_h; ++oy) {
++        for (uint32_t oy = job->row_first; oy < job->tile_h; oy += job->row_step) {
+             for (uint32_t tx = 0; tx < job->x_tiles; ++tx) {
+                 asm volatile(HMX_CLRACC_F16());
+                 for (uint32_t ky = 0; ky < 3; ++ky) {
+@@ -916,7 +1070,8 @@ static void conv2d_init_prepare_state(
+         .kh = kp->kh,
+         .kw = kp->kw,
+         .ic_blocks = kp->ic_padded / 32,
+-        .n_groups = kp->ic / kp->activation_group_channels,
++        .ic = kp->ic,
++        .n_groups = (kp->ic + kp->activation_group_channels - 1u) / kp->activation_group_channels,
+         .group_channels = kp->activation_group_channels,
+         .k_tiles = kp->k_tiles,
+         .activation_k_tiles = kp->activation_k_tiles,
+@@ -936,6 +1091,7 @@ static void conv2d_init_prepare_state(
+                                (HTP_CONV2D_TILE_W / 2u) +
+                                (src->type == HTP_TYPE_F16 ? 64u : 32u) <= src->ne[0],
+         .input_f16 = src->type == HTP_TYPE_F16,
++        .reflect = (kp->flags & HTP_CONV2D_REFLECT) != 0,
+     };
+ }
+ 
+@@ -1127,13 +1283,19 @@ int op_conv2d(struct htp_ops_context * octx) {
+          dst->ne[2] != weight->ne[3] || src->ne[2] != weight->ne[2])) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
++    const uint32_t stride = (kp->flags & HTP_CONV2D_STRIDE2) ? 2u : 1u;
++    if (stride == 2 && (dst->type != HTP_TYPE_F32 || kp->kh != 3 ||
++                        (kp->flags & (HTP_CONV2D_RESIDUAL | HTP_CONV2D_DUP_UP_RESIDUAL | HTP_CONV2D_UPSCALE2)))) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
+     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+         return HTP_STATUS_OK;
+     }
+ 
++    // Blocks count in positions before the stride.
+     const uint32_t oc = kp->oc;
+-    const uint32_t ow = dst->ne[0];
+-    const uint32_t oh = dst->ne[1];
++    const uint32_t ow = dst->ne[0] * stride;
++    const uint32_t oh = dst->ne[1] * stride;
+     uint8_t * base = (uint8_t *) octx->ctx->vtcm_base;
+     __fp16 * bbuf[2] = {
+         VTCM_LAYOUT_PTR(__fp16, base, kp->off_weight[0]),
+@@ -1173,9 +1335,9 @@ int op_conv2d(struct htp_ops_context * octx) {
+         .dst = (float *) dst->data,
+         .bias = bias,
+         .residual = residual,
+-        .output_plane = (size_t) ow * oh,
+-        .ow = ow,
+-        .oh = oh,
++        .output_plane = (size_t) dst->ne[0] * dst->ne[1],
++        .ow = dst->ne[0],
++        .oh = dst->ne[1],
+         .residual_w = residual_w,
+         .residual_h = residual_h,
+         .residual_channel_ratio = residual_channel_ratio,
+@@ -1295,6 +1457,12 @@ int op_conv2d(struct htp_ops_context * octx) {
+         conv3d_pack_current_slice(octx, kp, 0, oc, bbuf[0]);
+     }
+ 
++    if (kp->ic != kp->ic_padded && nblocks > 1) {
++        // what no channel writes to; conv2d_prepare_activation() does the same for the first slot
++        memset(abuf[1], 0, (size_t) kp->m_tiles / kp->tile_h * (kp->tile_h + kp->kh - 1u) *
++                               kp->activation_k_tiles * HTP_CONV2D_TILE_BYTES);
++    }
++
+     struct conv2d_hmx_job jobs[2];
+     const struct conv2d_tile first_tile = conv2d_get_tile(kp, ow, oh, nx, 0);
+     htp_trace_event_start(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_A_PREP, 0);
+diff --git a/src/ggml-hexagon/htp/conv2d-ops.h b/src/ggml-hexagon/htp/conv2d-ops.h
+index 8d92ade..12748a7 100644
+--- a/src/ggml-hexagon/htp/conv2d-ops.h
++++ b/src/ggml-hexagon/htp/conv2d-ops.h
+@@ -16,6 +16,8 @@ enum htp_conv2d_flags {
+     HTP_CONV2D_UPSCALE2 = 1u << 2,
+     HTP_CONV2D_CAUSAL3D = 1u << 3,
+     HTP_CONV2D_DUP_UP_RESIDUAL = 1u << 4,
++    HTP_CONV2D_REFLECT = 1u << 5,  // the border around the input mirrors it instead of being zero
++    HTP_CONV2D_STRIDE2 = 1u << 6,  // only every other row and column of the output, from the first on
+ };
+ 
+ struct htp_conv2d_kernel_params {
+diff --git a/src/ggml-hexagon/htp/cpy-ops.c b/src/ggml-hexagon/htp/cpy-ops.c
+index 7beb800..5ec4a0d 100644
+--- a/src/ggml-hexagon/htp/cpy-ops.c
++++ b/src/ggml-hexagon/htp/cpy-ops.c
+@@ -360,7 +360,8 @@ static inline void cpy_dma_sametype_sameshape(
+ ) {
+     const bool contiguous_outer =
+         (ne02 == 1 || (nb02 == ne01 * nb01 && nb2 == ne01 * nb1)) &&
+-        (ne03 == 1 || (nb03 == ne02 * nb02 && nb3 == ne02 * nb2));
++        // Not ne02 * nb02: nb02 says nothing about the rows if ne02 is 1.
++        (ne03 == 1 || (nb03 == ne01 * ne02 * nb01 && nb3 == ne01 * ne02 * nb1));
+ 
+     // DMA bypasses the DSP data cache. Write back src so it observes the
+     // latest HVX output, and clean+invalidate dst so neither a later cached
+diff --git a/src/ggml-hexagon/htp/hmx-queue.c b/src/ggml-hexagon/htp/hmx-queue.c
+index c369d3d..f1a9674 100644
+--- a/src/ggml-hexagon/htp/hmx-queue.c
++++ b/src/ggml-hexagon/htp/hmx-queue.c
+@@ -48,6 +48,9 @@ static inline void hmx_queue_process(hmx_queue_t q, bool* killed) {
+                     hmx_lock(q);
+                     htp_trace_event_start(q->trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                     d->func(d->data);
++                    // The HMX may finish its stores on its own time: wait for them before the job counts as done and
++                    // other threads read the result. Upstream does the same.
++                    asm volatile("syncht" ::: "memory");
+                     htp_trace_event_stop(q->trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                     break;
+             }
 diff --git a/src/ggml-hexagon/htp/hmx-w4a8-activation.h b/src/ggml-hexagon/htp/hmx-w4a8-activation.h
 index 8dd06bd..ff24649 100644
 --- a/src/ggml-hexagon/htp/hmx-w4a8-activation.h
@@ -1004,8 +1585,137 @@ index 2463826..1b26118 100644
          .dst_f16 = dst->type == HTP_TYPE_F16,
          .head_dim = head_dim,
          .n_heads = n_heads,
+diff --git a/src/ggml-hexagon/htp/work-queue.c b/src/ggml-hexagon/htp/work-queue.c
+index bb73e20..14ec413 100644
+--- a/src/ggml-hexagon/htp/work-queue.c
++++ b/src/ggml-hexagon/htp/work-queue.c
+@@ -29,9 +29,8 @@ struct work_queue_task_s {
+ 
+ // internal structure kept in thread-local storage per instance of work queue
+ struct work_queue_s {
+-    atomic_uint        seqn;      // seqno used to detect new jobs
+-    atomic_uint        idx_read;  // Updated by producer (pop/reclaim)
+-    unsigned int       idx_write; // Updated by producer (push)
++    atomic_uint        seqn;      // bumped for every push and wakeup, used with the futex
++    atomic_uint        n_tasks;   // number of tasks pushed so far, task t lives in queue[(t - 1) & idx_mask]
+     uint32_t           idx_mask;
+     uint32_t           capacity;
+ 
+@@ -54,41 +53,43 @@ static void work_queue_thread(void * context) {
+ 
+     FARF(HIGH, "work-queue: thread %u started", me->id);
+ 
+-    unsigned int prev_seqn = 0;
++    // Tasks run one at a time: the producer waits for a task before it pushes the next one. A worker
++    // that a task needs can therefore never miss it, and a worker only ever has to look at the newest
++    // task. Which one it has seen last is counted here and not derived from seqn: that one also changes
++    // for a wakeup, so a worker could find the same task behind two different values, run it twice and
++    // take the barrier below zero. The producer then waits forever.
++    unsigned int last = 0;
+ 
+     while (!atomic_load_explicit(&q->killed, memory_order_relaxed)) {
+-        unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
+-        if (seqn == prev_seqn) {
++        unsigned int seqn = atomic_load_explicit(&q->seqn,    memory_order_acquire);
++        unsigned int t    = atomic_load_explicit(&q->n_tasks, memory_order_acquire);
++        if (t == last) {
+             if (atomic_load_explicit(&q->active, memory_order_relaxed)) {
+                 hex_pause();
+             } else {
+-                qurt_futex_wait(&q->seqn, prev_seqn);
++                qurt_futex_wait(&q->seqn, seqn);
+             }
+             continue;
+         }
+ 
+-        prev_seqn = seqn;
++        last = t;
+ 
+-        // Process all active tasks in the queue
+-        unsigned int ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+-        unsigned int iw = q->idx_write;
++        struct work_queue_task_s * task = &q->queue[(t - 1) & q->idx_mask];
+ 
+-        while (ir != iw) {
+-            struct work_queue_task_s * task = &q->queue[ir];
++        work_queue_func_t func = task->func;
++        void *            data = task->data;
++        unsigned int      n    = task->n_threads;
+ 
+-            unsigned int n = task->n_threads;
+-            unsigned int i = me->id;
+-            if (i < n) {
+-                task->func(n, i, task->data);
++        // A worker that is not needed may fall behind until its slot is written again.
++        atomic_thread_fence(memory_order_acquire);
++        if (atomic_load_explicit(&q->n_tasks, memory_order_relaxed) - t >= q->idx_mask) {
++            continue;
++        }
+ 
+-                atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
+-            } else {
+-                while (atomic_load_explicit(&task->barrier, memory_order_relaxed) > 0) {
+-                    hex_pause();
+-                }
+-            }
++        if (me->id < n) {
++            func(n, me->id, data);
+ 
+-            ir = (ir + 1) & q->idx_mask;
++            atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
+         }
+     }
+ 
+@@ -101,23 +102,16 @@ bool work_queue_run_async(work_queue_t q, work_queue_func_t func, void * data, u
+         return false;
+     }
+ 
+-    unsigned int ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+-    unsigned int iw = q->idx_write;
++    unsigned int t = atomic_load_explicit(&q->n_tasks, memory_order_relaxed);
+ 
+-    if (((iw + 1) & q->idx_mask) == ir) {
+-        FARF(ERROR, "work-queue-push: queue is full\n");
+-        return false;
+-    }
+-
+-    struct work_queue_task_s * task = &q->queue[iw];
++    struct work_queue_task_s * task = &q->queue[t & q->idx_mask];
+     task->func      = func;
+     task->data      = data;
+     task->n_threads = n;
+     atomic_store_explicit(&task->barrier, n, memory_order_relaxed);
+ 
+-    q->idx_write = (iw + 1) & q->idx_mask;
+-
+     // publish job to workers (already awake and polling)
++    atomic_store_explicit(&q->n_tasks, t + 1, memory_order_release);
+     atomic_fetch_add_explicit(&q->seqn, 1, memory_order_release);
+ 
+     // main thread runs job #0
+@@ -131,8 +125,6 @@ bool work_queue_run_async(work_queue_t q, work_queue_func_t func, void * data, u
+ 
+     atomic_thread_fence(memory_order_acquire);
+ 
+-    atomic_store_explicit(&q->idx_read, (ir + 1) & q->idx_mask, memory_order_relaxed);
+-
+     return true;
+ }
+ 
+@@ -168,10 +160,9 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t capacity,
+         q->context[i].queue = q;
+     }
+ 
+-    atomic_init(&q->idx_read, 0);
++    atomic_init(&q->n_tasks,  0);
+     atomic_init(&q->seqn,     0);
+     atomic_init(&q->active,   false);
+-    q->idx_write = 0;
+     q->idx_mask  = capacity - 1;
+     q->killed    = 0;
+     for (int i = 0; i < (int) capacity; i++) {
 diff --git a/src/ggml.c b/src/ggml.c
-index 44900ba..0b7687d 100644
+index 44900ba..cffb669 100644
 --- a/src/ggml.c
 +++ b/src/ggml.c
 @@ -3260,6 +3260,11 @@ void ggml_qknorm_rope_set_fast(struct ggml_tensor * a, bool fast) {
@@ -1088,3 +1798,45 @@ index 44900ba..0b7687d 100644
  struct ggml_tensor * ggml_mul_mat_convrot_planes(struct ggml_context * ctx, struct ggml_tensor ** a, int n) {
      GGML_ASSERT(n >= 1 && n <= 3);
      for (int i = 0; i < n; ++i) {
+@@ -5577,6 +5607,41 @@ struct ggml_tensor * ggml_conv_3d_causal(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_conv_3d_causal_reflect(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++        struct ggml_tensor  * bias,
++        int                   channels,
++        int                   stride) {
++    GGML_ASSERT(a->ne[0] == 3 && a->ne[1] == 3);
++    GGML_ASSERT(stride == 1 || stride == 2);
++    GGML_ASSERT(b->ne[0] > 1 && b->ne[1] > 1 && b->ne[0] % stride == 0 && b->ne[1] % stride == 0);
++
++    struct ggml_tensor * result = ggml_conv_3d_causal(ctx, a, b, bias, channels, 1, 1, 1, 1, 1, 1);
++    if (stride == 2) {
++        result = ggml_new_tensor_4d(ctx, b->type, b->ne[0] / 2, b->ne[1] / 2, 1, a->ne[3] / channels);
++        ggml_set_op_params_i32(result, 0, 2);
++        ggml_set_op_params_i32(result, 1, 2);
++        ggml_set_op_params_i32(result, 2, 0);
++        ggml_set_op_params_i32(result, 3, 0);
++        ggml_set_op_params_i32(result, 4, 1);
++        ggml_set_op_params_i32(result, 5, 1);
++        ggml_set_op_params_i32(result, 6, channels);
++        result->op     = GGML_OP_CONV_3D_CAUSAL;
++        result->src[0] = a;
++        result->src[1] = b;
++        result->src[2] = bias;
++    }
++    ggml_set_op_params_i32(result, 8, 1);
++    return result;
++}
++
++void ggml_conv_3d_causal_set_single_frame_only(struct ggml_tensor * conv, bool only) {
++    GGML_ASSERT(conv->op == GGML_OP_CONV_3D_CAUSAL);
++    ggml_set_op_params_i32(conv, 7, only);
++}
++
+ // ggml_conv_transpose_2d_p0
+ 
+ static int64_t ggml_calc_conv_transpose_output_size(int64_t ins, int64_t ks, int s, int p) {
