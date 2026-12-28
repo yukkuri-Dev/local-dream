@@ -140,6 +140,8 @@ data class Model(
     val licenseNotice: String = "",
     val licenseConsent: String = "",
     val licenseUrl: String = "",
+    // Page on which the user has to ask for access before the download works, see HuggingFaceToken.
+    val accessUrl: String = "",
 ) {
     val isDit: Boolean get() = ditKind.isNotEmpty()
 
@@ -366,9 +368,21 @@ data class Model(
 
         // Only on ConvRot devices: there is no smaller file than INT4 that newer ones
         // could read. The engine converts the 16 bit part of the DiT on the first start.
-        val MINIMAX_H3_IMAGE_PACKAGE_FILES = listOf(
+        val MINIMAX_H3_IMAGE_PACKAGE_FILES = miniMaxH3ImagePackageFiles(
             "toxicdog/MiniMax-H3-Image-INT4-ConvRot/resolve/main/diffusion_models/" +
-                "minimax_h3_image_pruned_int4_convrot.safetensors|${DitEngine.CONVROT_DIT}",
+                "minimax_h3_image_pruned_int4_convrot.safetensors",
+        )
+
+        // Quantized with GPTQ and already packed. The license wants the user's agreement before
+        // access, so the author approves each download.
+        const val MINIMAX_H3_IMAGE_GPTQ_REPO = "CloverTech/MiniMax-H3-Image-INT4-GPTQ-LocalDream"
+        val MINIMAX_H3_IMAGE_GPTQ_PACKAGE_FILES = miniMaxH3ImagePackageFiles(
+            "$MINIMAX_H3_IMAGE_GPTQ_REPO/resolve/main/" +
+                "minimax_h3_image_pruned_int4_convrot_gptq.packed.safetensors",
+        )
+
+        private fun miniMaxH3ImagePackageFiles(dit: String) = listOf(
+            "$dit|${DitEngine.CONVROT_DIT}",
             "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/main/" +
                 "Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf|llm.gguf",
             "NicoLab28/ClipProj-MiniMax-H3/resolve/main/" +
@@ -733,7 +747,10 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createFlux3Model())
                 add(createQwenImage21Model())
                 add(createQwenImage21Model(turbo = true))
-                if (DitEngine.usesConvRotWeights()) add(createMiniMaxH3ImageModel())
+                if (DitEngine.usesConvRotWeights()) {
+                    add(createMiniMaxH3ImageModel(gptq = true))
+                    add(createMiniMaxH3ImageModel())
+                }
                 add(createKrea2TurboModel())
                 // Only ConvRot devices have two weight sets; newer ones read the
                 // same bf16 file for both, so they get a single entry.
@@ -929,24 +946,29 @@ class ModelRepository private constructor(private val context: Context) {
         )
     }
 
-    private fun createMiniMaxH3ImageModel(): Model {
-        val id = "minimax_h3_image"
+    private fun createMiniMaxH3ImageModel(gptq: Boolean = false): Model {
+        val id = if (gptq) "minimax_h3_image_gptq" else "minimax_h3_image"
+        val packageFiles =
+            if (gptq) Model.MINIMAX_H3_IMAGE_GPTQ_PACKAGE_FILES else Model.MINIMAX_H3_IMAGE_PACKAGE_FILES
         return Model(
             id = id,
-            name = "MiniMax H3 Image",
-            description = context.getString(R.string.minimax_h3_image_description),
+            name = if (gptq) "MiniMax H3 Image GPTQ" else "MiniMax H3 Image",
+            description = context.getString(
+                if (gptq) R.string.minimax_h3_image_gptq_description else R.string.minimax_h3_image_description,
+            ),
             baseUrl = baseUrl,
-            packageFiles = Model.MINIMAX_H3_IMAGE_PACKAGE_FILES,
+            packageFiles = packageFiles,
             licenseNotice = context.getString(R.string.minimax_h3_image_license_notice),
             licenseConsent = context.getString(R.string.minimax_h3_image_license_consent),
             licenseUrl = "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE",
+            accessUrl = if (gptq) "https://huggingface.co/${Model.MINIMAX_H3_IMAGE_GPTQ_REPO}" else "",
             generationSize = 1024,
-            approximateSize = "17.4GB",
+            approximateSize = if (gptq) "15.2GB" else "17.4GB",
             isDownloaded = Model.isDitPackageDownloaded(
                 context,
                 id,
                 "minimaxh3",
-                Model.MINIMAX_H3_IMAGE_PACKAGE_FILES,
+                packageFiles,
             ),
             codeDefaults = ModelConfig(
                 prompt = "A red ceramic mug on a wooden desk by the window, snowy mountains outside, " +
@@ -1380,7 +1402,8 @@ class ModelRepository private constructor(private val context: Context) {
             // DiT
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
-            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq", "minimax_h3_image",
+            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
+            "minimax_h3_image", "minimax_h3_image_gptq",
         )
 
         // Case-sensitive like app storage (ext4). Pass ignoreCase where the

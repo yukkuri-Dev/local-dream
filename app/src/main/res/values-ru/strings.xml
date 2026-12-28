@@ -257,6 +257,7 @@
 
     <!-- Error Messages -->
     <string name="error_download_failed">Не удалось скачать: %s</string>
+    <string name="error_model_access">Нет доступа к этой модели (%s). Запросите доступ на её странице Hugging Face и введите токен доступа. Источником должен быть huggingface.co.</string>
     <string name="error_request_failed">Ошибка запроса: %s</string>
     <string name="unknown_error">неизвестная ошибка</string>
 
@@ -475,9 +476,14 @@
     <string name="qwen_image_2_1_turbo_description">DiT FP8 с Qwen3-VL-8B, 8 шагов.</string>
     <string name="krea_2_turbo_description">DiT 12B, 8 шагов.</string>
     <string name="minimax_h3_image_description">Экспериментально. DiT 20B INT4 с Qwen3-VL-8B, 6 шагов (4 — быстрее, но с чуть меньшей детализацией). После первого запуска займёт ещё 0,4 ГБ. Нельзя использовать в ЕС, Великобритании, Южной Корее и США.</string>
+    <string name="minimax_h3_image_gptq_description">Экспериментально. Веса INT4 заново квантованы методом GPTQ, качество изображений выше, чем у MiniMax H3 Image. 6 шагов (4 — быстрее, но с чуть меньшей детализацией). Для скачивания нужно одобрение на Hugging Face. Нельзя использовать в ЕС, Великобритании, Южной Корее и США.</string>
     <string name="minimax_h3_image_license_notice">Поддержка этой модели экспериментальная. Модель распространяется по лицензии MiniMax-H3-Image Community License, которая не действует в Европейском союзе, Великобритании, Южной Корее и Соединённых Штатах.</string>
     <string name="minimax_h3_image_license_consent">Я не буду использовать эту модель и созданные с её помощью изображения в ЕС, Великобритании, Южной Корее и США и буду соблюдать ограничения на использование из раздела V и приложения A (Exhibit A) лицензии.</string>
     <string name="read_license">Полный текст лицензии</string>
+    <string name="model_access_hint">Для этой модели нужно одобрение. Запросите доступ на её странице Hugging Face, дождитесь одобрения и введите токен доступа того же аккаунта (тип Read). Скачивание работает, только если источник — huggingface.co.</string>
+    <string name="model_access_request">Запросить доступ на Hugging Face</string>
+    <string name="huggingface_token">Токен доступа Hugging Face</string>
+    <string name="huggingface_token_hint">Нужен только для моделей с одобрением. Отправляется только на huggingface.co.</string>
     <string name="anima_turbo_description">Аниме-DiT 2B с Qwen3 0.6B, 8 шагов. Некоммерческая лицензия.</string>
     <string name="anima_turbo_gptaq_description">Более высокое качество. Аниме-DiT 2B INT4 (GPTAQ) с Qwen3 0.6B, 8 шагов. Некоммерческая лицензия.</string>
     <string name="anima_turbo_gptq_description">Стабильная. Аниме-DiT 2B INT4 (GPTQ) с Qwen3 0.6B, 8 шагов. Некоммерческая лицензия.</string>
