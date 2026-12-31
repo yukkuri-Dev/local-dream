@@ -1,0 +1,109 @@
+diff --git a/src/ggml-hexagon/htp/cpy-ops.c b/src/ggml-hexagon/htp/cpy-ops.c
+index 9d2b272..9314cf3 100644
+--- a/src/ggml-hexagon/htp/cpy-ops.c
++++ b/src/ggml-hexagon/htp/cpy-ops.c
+@@ -377,11 +377,11 @@ static inline void cpy_dma_sametype_sameshape(
+         uint32_t rows = ne01 * ne02 * ne03;
+         while (rows > 0) {
+             const uint32_t chunk = hex_smin(rows, 65535u);
+-            if (!dma_queue_push(q, dma_make_ptr(dst_ptr, src_ptr),
+-                                nb1, nb01, ne00 * elem_size, chunk)) {
++            if (!dma_queue_push_rows(q, dma_make_ptr(dst_ptr, src_ptr),
++                                     nb1, nb01, ne00 * elem_size, chunk)) {
+                 dma_queue_flush(q);
+-                dma_queue_push(q, dma_make_ptr(dst_ptr, src_ptr),
+-                               nb1, nb01, ne00 * elem_size, chunk);
++                dma_queue_push_rows(q, dma_make_ptr(dst_ptr, src_ptr),
++                                    nb1, nb01, ne00 * elem_size, chunk);
+             }
+             dst_ptr += (size_t) chunk * nb1;
+             src_ptr += (size_t) chunk * nb01;
+@@ -396,9 +396,9 @@ static inline void cpy_dma_sametype_sameshape(
+             uint8_t * dst_ptr  = (uint8_t *) dst->data  + i02 * nb2  + i03 * nb3;
+             uint8_t * src0_ptr = (uint8_t *) src0->data + i02 * nb02 + i03 * nb03;
+ 
+-            if (!dma_queue_push(q, dma_make_ptr(dst_ptr, src0_ptr), nb1, nb01, ne00 * elem_size, ne01)) {
++            if (!dma_queue_push_rows(q, dma_make_ptr(dst_ptr, src0_ptr), nb1, nb01, ne00 * elem_size, ne01)) {
+                 dma_queue_flush(q);
+-                dma_queue_push(q, dma_make_ptr(dst_ptr, src0_ptr), nb1, nb01, ne00 * elem_size, ne01);
++                dma_queue_push_rows(q, dma_make_ptr(dst_ptr, src0_ptr), nb1, nb01, ne00 * elem_size, ne01);
+             }
+         }
+     }
+diff --git a/src/ggml-hexagon/htp/dma-queue.h b/src/ggml-hexagon/htp/dma-queue.h
+index 1c359e7..1b7f100 100644
+--- a/src/ggml-hexagon/htp/dma-queue.h
++++ b/src/ggml-hexagon/htp/dma-queue.h
+@@ -391,6 +391,30 @@ static inline bool dma_queue_push(dma_queue *q, dma_ptr dptr, size_t dst_stride,
+ 
+ #endif
+ 
++// Like dma_queue_push(), for callers that only ever wait for the whole queue (dma_queue_flush()).
++//
++// Below v75 a 2d descriptor has 16-bit fields, and dma_queue_push() lets the DSP copy what does not fit:
++// it drains the queue, then flushes and memcpy()s row by row, with nothing overlapping the compute.
++// Here such a transfer becomes one 1d descriptor per row instead (24-bit size). That is more than one ring
++// entry, and the oldest entries are popped when the ring is full, so the caller must not pop entries by itself.
++static inline bool dma_queue_push_rows(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
++#if __HVX_ARCH__ < 75
++    const bool fits = row_size <= DMA_MAX_FIELD_VAL && nrows <= DMA_MAX_FIELD_VAL &&
++                      src_stride <= DMA_MAX_FIELD_VAL && dst_stride <= DMA_MAX_FIELD_VAL;
++    const bool block = row_size == src_stride && row_size == dst_stride && row_size * nrows <= DMA_MAX_1D_SIZE;
++    if (!fits && !block && row_size <= DMA_MAX_1D_SIZE) {
++        for (size_t i = 0; i < nrows; i++) {
++            const dma_ptr row = dma_make_ptr((uint8_t *) dptr.dst + i * dst_stride, (const uint8_t *) dptr.src + i * src_stride);
++            while (!dma_queue_push_single_1d(q, row, row_size)) {
++                dma_queue_pop(q);
++            }
++        }
++        return true;
++    }
++#endif
++    return dma_queue_push(q, dptr, dst_stride, src_stride, row_size, nrows);
++}
++
+ static inline bool dma_queue_push_ddr_to_vtcm(dma_queue * q, dma_ptr dptr, size_t dst_row_size, size_t src_row_size, size_t nrows) {
+     return dma_queue_push(q, dptr, dst_row_size, src_row_size, src_row_size, nrows);
+ }
+diff --git a/src/ggml-hexagon/htp/wino.c b/src/ggml-hexagon/htp/wino.c
+index 957299f..02ff79b 100644
+--- a/src/ggml-hexagon/htp/wino.c
++++ b/src/ggml-hexagon/htp/wino.c
+@@ -103,7 +103,7 @@ static inline void wino_load(dma_queue * q, struct winograd * s, unsigned cp, un
+         unsigned depth = f ? s->T : s->cached;
+         const uint8_t * src = (const uint8_t *) (f ? s->x : s->history) + (cp * 2 * depth * wh + y0 * w) * s->bytes;
+         uint8_t * dst = (uint8_t *) p + ((f ? g * 4 : 0) * 6 * w + (!y ? w : 0)) * s->bytes;
+-        dma_queue_push(q, dma_make_ptr(dst, src), 6 * w * s->bytes, wh * s->bytes, w * count * s->bytes, depth * g * 2);
++        dma_queue_push_rows(q, dma_make_ptr(dst, src), 6 * w * s->bytes, wh * s->bytes, w * count * s->bytes, depth * g * 2);
+     }
+ }
+ 
+@@ -193,7 +193,7 @@ static void wino_input(unsigned n, unsigned i, void * data) {
+         }
+         asm volatile("syncht" ::: "memory");
+         vec * target = (vec *) s->A + j0 * 3 * rank * ch + cp0;
+-        dma_queue_push(dma, dma_make_ptr(target, buf), ch * 128, g * 128, g * 128, s->tx * rank * 3);
++        dma_queue_push_rows(dma, dma_make_ptr(target, buf), ch * 128, g * 128, g * 128, s->tx * rank * 3);
+     }
+     dma_queue_flush(dma);
+     asm volatile("syncht" ::: "memory");
+@@ -289,7 +289,7 @@ static void wino_gemm(struct winograd * s, int nstep) {
+     const unsigned chunks = (s->ocb + nstep - 1) / nstep;
+     const unsigned count = chunks * 6 * (s->T + 2);
+     dma_queue_push_single_1d(dma, dma_make_ptr(jobs[0].w, s->W), k * nstep * 2048);
+-    dma_queue_push(dma, dma_make_ptr(jobs[0].a, s->A), k * 2048, k * 2048 * (s->T + 2) * 6, k * 2048, m);
++    dma_queue_push_rows(dma, dma_make_ptr(jobs[0].a, s->A), k * 2048, k * 2048 * (s->T + 2) * 6, k * 2048, m);
+     dma_queue_flush(dma);
+     for (unsigned i = 0; i < count; i++) {
+         unsigned b = i / chunks;
+@@ -304,8 +304,8 @@ static void wino_gemm(struct winograd * s, int nstep) {
+             else {
+                 __fp16 * other = jobs[0].c + nstep * m * TILE;
+                 next->a = job->a < other ? other + nstep * k * TILE : base + (1 + nstep * k) * TILE;
+-                dma_queue_push(dma, dma_make_ptr(next->a, s->A + (b + 1) * k * TILE), k * 2048,
+-                               k * 2048 * (s->T + 2) * 6, k * 2048, m);
++                dma_queue_push_rows(dma, dma_make_ptr(next->a, s->A + (b + 1) * k * TILE), k * 2048,
++                                    k * 2048 * (s->T + 2) * 6, k * 2048, m);
+             }
+             unsigned index = b * s->ocb + n + job->n;
+             unsigned step = hex_smin(nstep, s->ocb - index % s->ocb);

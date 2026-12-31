@@ -123,6 +123,10 @@ apply_local_patches("${SDCPP_DIR}/ggml"
     ggml-hexagon-dsp-fixes.patch
     # MiniMax-H3-Image: what its blocks and its VAE need from the fused ops above.
     ggml-hexagon-h3-image.patch
+    # The Winograd convolution of the Wan VAE has strides a v73 2d descriptor cannot
+    # hold, so the DSP copied hundreds of GB per video itself. Queue its rows as 1d
+    # descriptors. Only libggml-htp-v73.so changes.
+    ggml-hexagon-wino-dma.patch
 )
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
