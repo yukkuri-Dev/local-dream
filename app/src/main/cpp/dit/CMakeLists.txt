@@ -110,6 +110,9 @@ apply_local_patches("${SDCPP_DIR}/ggml"
     # A lost wakeup in the DSP's worker queue (a model could stop for good), wrong vectors in ConvRot matmuls and
     # convolutions before v79, and an error instead of waiting forever for a DSP that does not answer.
     ggml-hexagon-dsp-fixes.patch
+    # DMA writes the results of many ops past the DSP's cache. Lines of an older tensor in the same memory that were
+    # still dirty were written back later, over the new data: colour noise in the tiles of MiniMax-H3-Image.
+    ggml-hexagon-stale-cache.patch
 )
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
