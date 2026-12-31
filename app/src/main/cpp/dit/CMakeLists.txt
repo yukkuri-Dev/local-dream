@@ -78,6 +78,9 @@ apply_local_patches("${SDCPP_DIR}"
     # reorders the rows of q and k, and the token refiner is converted to INT4 once, to a file beside it.
     # Files with packed weights (dit_engine_api.pack_weights) can be read. FastH3, the video model, runs as before.
     stable-diffusion.cpp-h3-image.patch
+    # FastWan: a T5 encoder that finds no memory on the NPU fails the generation with an error instead of a
+    # GGML_ASSERT that takes the process down.
+    stable-diffusion.cpp-text-encoder-errors.patch
 )
 apply_local_patches("${SDCPP_DIR}/ggml"
     ggml.patch

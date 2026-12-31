@@ -1,0 +1,32 @@
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+index 8f9f226..d883db7 100644
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -1475,7 +1475,10 @@ struct T5CLIPEmbedder : public Conditioner {
+                                                    input_ids,
+                                                    t5_attn_mask_chunk,
+                                                    false);
+-            GGML_ASSERT(!chunk_hidden_states.empty());
++            if (chunk_hidden_states.empty()) {
++                LOG_ERROR("t5 text encoding failed");
++                return {};
++            }
+             chunk_hidden_states = apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
+ 
+             if (zero_out_masked) {
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index cc979c0..c37fafd 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -1472,6 +1472,11 @@ namespace sd::pipeline {
+                                                                        sd_vid_gen_params,
+                                                                        request,
+                                                                        latents);
++        // An encoder that ran out of memory returns nothing.
++        if (embeds.cond.c_crossattn.empty() || (request.use_uncond && embeds.uncond.c_crossattn.empty())) {
++            LOG_ERROR("text encoding failed");
++            return false;
++        }
+         if (latent_upscale_enabled) {
+             LOG_INFO("generate_video %dx%dx%d -> LTX latent spatial upscale",
+                      request.width,

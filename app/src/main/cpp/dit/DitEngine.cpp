@@ -102,6 +102,10 @@ struct dit_ctx {
   // compute_limit_hit records that it fired during the current generation.
   int compute_limit_mib = 0;
   bool compute_limit_hit = false;
+  // What a video model may map at the same time (MiB) when it has to be streamed; 0 = it runs whole.
+  int video_budget_mib = 0;
+  // A segment, a VAE tile or its weights found no room on the HTP device in this generation.
+  bool memory_short = false;
 };
 
 namespace {
@@ -120,6 +124,11 @@ void forward_log(enum sd_log_level_t level, const char *text, void *) {
   // stage across the otherwise phase-less callback ABI.
   if (g_active.ctx && text && std::strstr(text, "htp_compute_limit:")) {
     g_active.ctx->compute_limit_hit = true;  // logged by the sd.cpp compute-limit patch
+  }
+  if (g_active.ctx && text &&
+      (std::strstr(text, "cannot make enough memory available on HTP") ||  // model manager
+       std::strstr(text, "buffer mapping failed"))) {                      // ggml-hexagon
+    g_active.ctx->memory_short = true;
   }
   if (g_active.ctx && text) {
     if (std::strstr(text, "generating image:") || std::strstr(text, "generate_video ")) {
@@ -194,8 +203,14 @@ constexpr size_t kDitComputeReserve = 1024 * kMiB;
 // values, which are MiB. Qwen Image 2.1 is exempt: it has no single_blocks stage and ran at 970 MiB.
 constexpr int kHtpV73ComputeLimitMiB = 860;
 
+// From this arch on, FastWan runs whole as before: its T5 (3.3 GB) and DiT (4.9 GB) were seen in one
+// segment on an 8 Elite (v79). Below it they do not fit: 8 Gen 2 maps 2 to 3 GiB, and an 8 Gen 3
+// already failed to map a 5.2 GB text encoder.
+constexpr int kHtpWholeVideoArch = 79;
+
 struct HtpAutoBudget {
   std::string max_vram;   // sd.cpp --max-vram value, GiB
+  int budget_mib = 0;     // the same in MiB
   bool params_disk = false;
   int arch = 0;           // Hexagon arch (73, 75, ...) when the measurement succeeded
 };
@@ -241,6 +256,7 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%.3f", gib);
   out->max_vram = buf;
+  out->budget_mib = static_cast<int>(budget / kMiB);
 
   std::error_code ec;
   const auto dit_bytes = std::filesystem::file_size(params->diffusion_model_path, ec);
@@ -313,9 +329,16 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   // evictable when it cannot stay mapped next to its activations.
   HtpAutoBudget auto_budget;
   if (wan) {
-    // Keep the 5B DiT intact and release each component between stages.
+    // Release each component between stages.
     sd_params.params_backend = "all=disk";
-    sd_params.disable_segmented_compute = true;
+    if (htp_auto_budget(params, &auto_budget) && auto_budget.arch < kHtpWholeVideoArch) {
+      // Stream T5 and the DiT in segments, and decode the video in tiles (sample_video).
+      sd_params.max_vram = auto_budget.max_vram.c_str();
+    } else {
+      // Keep the 5B DiT intact.
+      auto_budget.budget_mib = 0;
+      sd_params.disable_segmented_compute = true;
+    }
   } else if (h3) {
     sd_params.backend = "all=HTP0";
     sd_params.params_backend = "te=disk,diffusion=disk";
@@ -336,6 +359,7 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
              params->kind != DIT_MODEL_QWEN_IMAGE_2_1) {
     ctx->compute_limit_mib = kHtpV73ComputeLimitMiB;
   }
+  if (wan) ctx->video_budget_mib = auto_budget.budget_mib;
   ctx->sd = new_sd_ctx(&sd_params);
   if (!ctx->sd) {
     g_create_error = "new_sd_ctx failed";
@@ -354,6 +378,58 @@ void engine_destroy(dit_ctx *ctx) {
   if (!ctx) return;
   if (ctx->sd) free_sd_ctx(ctx->sd);
   delete ctx;
+}
+
+// Spatial tiles for the FastWan VAE, in latent pixels (16x16 image pixels).
+struct VaeTiles {
+  int width = 0;
+  int height = 0;
+  float overlap = 0.f;  // fraction of a tile, for sd.cpp
+};
+
+// Pick the tiles that decode a width x height video (in latent pixels) with the least work within
+// budget_mib and, if not 0, compute_limit_mib. False if the whole frame fits.
+//
+// While it decodes one latent frame after the other, a tile of p latent pixels keeps mapped
+//   1060 MiB       the decoder
+//   0.893 * p MiB  the state between the latent frames
+//   p + 254 MiB    the compute buffer: activations and a scratch for the 3D convolutions, plus up to
+//                  52 MiB that the allocator loses between 340 and 460 pixels
+// These are the engine's own numbers for 451 tile shapes. 1280x704 as a whole would take almost 8 GiB.
+bool plan_wan_vae_tiles(int width, int height, int budget_mib, int compute_limit_mib, VaeTiles *out) {
+  const auto fits = [&](int pixels) {
+    const double compute = pixels + 254 + (pixels >= 340 && pixels <= 460 ? 52 : 0);
+    return 1060 + 0.893 * pixels + compute <= budget_mib &&
+           (compute_limit_mib <= 0 || compute <= compute_limit_mib);
+  };
+  if (fits(width * height)) return false;
+
+  // The size of n equal tiles that cover size with the overlap.
+  const auto side = [](int size, int n, int overlap) { return (size + (n - 1) * overlap + n - 1) / n; };
+  // Too small a budget for any tile: try the smallest one, the engine refuses it if it does not fit.
+  *out = {std::min(width, 8), std::min(height, 8), 0.f};
+  double least = std::numeric_limits<double>::max();
+  // Sides of 192 image pixels or more with an overlap of 64. Smaller ones with an overlap of 48 only
+  // where nothing else fits (a v73 phone that maps 1792 MiB).
+  int overlap = 4;
+  for (int min_side = 12;; min_side = 8, overlap = 3) {
+    for (int nx = 1; nx == 1 || side(width, nx, overlap) >= min_side; ++nx) {
+      for (int ny = 1; ny == 1 || side(height, ny, overlap) >= min_side; ++ny) {
+        const int w = side(width, nx, overlap), h = side(height, ny, overlap);
+        const double work = static_cast<double>(nx) * ny * (w * h + 64);  // 64: work every tile has
+        if (fits(w * h) && work < least) {
+          least = work;
+          *out = {w, h, 0.f};
+        }
+      }
+    }
+    if (least < std::numeric_limits<double>::max() || min_side == 8) break;
+  }
+  // sd.cpp has one overlap fraction for both directions: take the one the shorter tiled side needs.
+  const int shorter = std::min(out->width < width ? out->width : out->height,
+                               out->height < height ? out->height : out->width);
+  out->overlap = (overlap + 0.01f) / shorter;
+  return true;
 }
 
 bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frames,
@@ -379,6 +455,15 @@ bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frame
   if (wan) {
     gen.vae_tiling_params.temporal_tiling = true;
     gen.vae_tiling_params.extra_tiling_args = "temporal_tile_frames=1";
+    VaeTiles tiles;
+    if (ctx->video_budget_mib > 0 &&
+        plan_wan_vae_tiles(params.width / 16, params.height / 16, ctx->video_budget_mib,
+                           ctx->compute_limit_mib, &tiles)) {
+      gen.vae_tiling_params.enabled = true;
+      gen.vae_tiling_params.tile_size_x = tiles.width;
+      gen.vae_tiling_params.tile_size_y = tiles.height;
+      gen.vae_tiling_params.target_overlap = tiles.overlap;
+    }
   } else {
     sample.flow_shift = 12.f;
   }
@@ -402,6 +487,7 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   // The limit is process-wide state read by stable-diffusion.cpp; generations are serialized by
   // g_gen_mutex, so export this context's value (0 = none) for the run that follows.
   ctx->compute_limit_hit = false;
+  ctx->memory_short = false;
   setenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB", std::to_string(ctx->compute_limit_mib).c_str(), 1);
 
   sd_img_gen_params_t gen;
@@ -519,10 +605,14 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
     } else if (!cancelled && ctx->compute_limit_hit) {
       // Refused before the segment ran, so the session is intact and the next request can proceed.
       ctx->last_error =
-          "htp_compute_limit: this resolution and prompt length need a larger compute buffer than "
-          "this device can run reliably (limit " +
-          std::to_string(ctx->compute_limit_mib) +
-          " MiB). Use a smaller resolution or a shorter prompt.";
+          std::string("htp_compute_limit: this resolution and ") + (video_model ? "video" : "prompt") +
+          " length need a larger compute buffer than this device can run reliably (limit " +
+          std::to_string(ctx->compute_limit_mib) + " MiB). Use a smaller resolution or a shorter " +
+          (video_model ? "video." : "prompt.");
+    } else if (!cancelled && video_model && ctx->memory_short) {
+      ctx->last_error =
+          "htp_out_of_memory: this resolution and video length need more memory than the NPU of this "
+          "device can map. Use a smaller resolution or a shorter video.";
     }
     if (images) free_sd_images(images, std::max(0, image_count));
     return false;
