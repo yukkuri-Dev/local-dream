@@ -9,15 +9,17 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.R
-import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.HuggingFaceToken
 import io.github.xororz.localdream.data.Model
+import io.github.xororz.localdream.data.ModelRepository
 import io.github.xororz.localdream.data.ModelStorage
+import io.github.xororz.localdream.data.SharedFiles
 import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.utils.Http
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.cancellation.CancellationException
@@ -25,6 +27,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -256,8 +260,9 @@ class ModelDownloadService : Service() {
      *
      * A file that is already there at its published size is kept, so a
      * download interrupted after 6 of 8GB resumes on the next attempt instead
-     * of starting over. Progress is reported across the whole package, using
-     * the sizes a HEAD request reports up front.
+     * of starting over. So is one that another model already downloaded from the
+     * same address ([completePackage]). Progress is reported across the whole
+     * package, using the sizes a HEAD request reports up front.
      */
     private suspend fun downloadPackageFiles(
         modelId: String,
@@ -276,36 +281,20 @@ class ModelDownloadService : Service() {
         // can come from different repositories, and the names they are
         // published under are not the ones the backend looks for.
         val parts = fileNames.map { entry ->
-            val remote = entry.substringBefore('|')
-            val local = entry.substringAfter('|', remote.substringAfterLast('/'))
-            remote to local
+            val (remote, local) = Model.packageEntry(entry)
+            val url = "$base/$remote"
+            PackagePart(url, File(modelDir, local), remoteSize(url))
         }
+        val totalBytes = parts.sumOf { it.size.coerceAtLeast(0L) }
+        val repository = ModelRepository.getInstance(this@ModelDownloadService).apply { ensureLoaded() }
+        val others = SharedFiles.byAddress(repository.models.filter { it.id != modelId }, getModelsDir())
 
-        val sizes = parts.associate { (remote, _) -> remote to remoteSize("$base/$remote") }
-        val totalBytes = sizes.values.sumOf { it.coerceAtLeast(0L) }
-        var completedBytes = 0L
-
-        for ((remote, local) in parts) {
-            val dest = File(modelDir, local)
-            val expected = sizes[remote] ?: -1L
-            // A DiT that was packed here is complete too, although it is smaller than the published file.
-            if (dest.exists() && expected > 0 && (dest.length() == expected || DitEngine.isPacked(dest))) {
-                completedBytes += expected
-                Log.i(TAG, "Package file already complete: $local")
-                continue
+        completePackage(parts, others, log = { Log.i(TAG, it) }) { part, from, to, completedBytes ->
+            if (from == null) {
+                downloadFile(part.url, to, modelId, modelName, completedBytes, totalBytes)
+            } else {
+                from.inputStream().use { writeFile(it, part.size, to, modelId, modelName, completedBytes, totalBytes) }
             }
-            val part = File(modelDir, "$local.part")
-            downloadFile(
-                url = "$base/$remote",
-                destFile = part,
-                modelId = modelId,
-                modelName = modelName,
-                packageOffset = completedBytes,
-                packageTotal = totalBytes,
-            )
-            if (dest.exists()) dest.delete()
-            if (!part.renameTo(dest)) throw IOException("Failed to install $local")
-            completedBytes += if (expected > 0) expected else dest.length()
         }
 
         // Written last: it is what marks the package complete to the scanner,
@@ -379,41 +368,8 @@ class ModelDownloadService : Service() {
 
             val body = response.body ?: throw Exception("Response body is null")
             val totalBytes = body.contentLength()
-            var downloadedBytes = 0L
-            var lastUpdateTime = 0L
-
-            java.io.BufferedOutputStream(FileOutputStream(destFile)).use { output ->
-                body.byteStream().buffered().use { input ->
-                    val buffer = ByteArray(32 * 1024)
-                    var bytes: Int
-
-                    while (input.read(buffer).also { bytes = it } != -1) {
-                        output.write(buffer, 0, bytes)
-                        downloadedBytes += bytes
-
-                        val currentTime = System.currentTimeMillis()
-                        if (currentTime - lastUpdateTime >= 500 || downloadedBytes == totalBytes) {
-                            lastUpdateTime = currentTime
-                            val reportedDone = packageOffset + downloadedBytes
-                            val reportedTotal = if (packageTotal > 0) packageTotal else totalBytes
-                            val progress = if (reportedTotal > 0) {
-                                reportedDone.toFloat() / reportedTotal
-                            } else {
-                                0f
-                            }
-
-                            _downloadState.value = DownloadState.Downloading(
-                                modelId,
-                                progress,
-                                reportedDone,
-                                reportedTotal,
-                            )
-
-                            updateNotification(modelName, progress)
-                        }
-                    }
-                }
-            }
+            val downloadedBytes =
+                writeFile(body.byteStream(), totalBytes, destFile, modelId, modelName, packageOffset, packageTotal)
 
             // Guard against silently truncated downloads: a dropped connection
             // ends the read loop without throwing, leaving a partial file.
@@ -423,6 +379,55 @@ class ModelDownloadService : Service() {
                 )
             }
         }
+    }
+
+    /** Writes [source] to [destFile], reporting the progress, and returns its size. */
+    private suspend fun writeFile(
+        source: InputStream,
+        totalBytes: Long,
+        destFile: File,
+        modelId: String,
+        modelName: String,
+        packageOffset: Long,
+        packageTotal: Long,
+    ): Long {
+        var writtenBytes = 0L
+        var lastUpdateTime = 0L
+
+        java.io.BufferedOutputStream(FileOutputStream(destFile)).use { output ->
+            source.buffered().use { input ->
+                val buffer = ByteArray(32 * 1024)
+                var bytes: Int
+
+                while (input.read(buffer).also { bytes = it } != -1) {
+                    currentCoroutineContext().ensureActive()
+                    output.write(buffer, 0, bytes)
+                    writtenBytes += bytes
+
+                    val currentTime = System.currentTimeMillis()
+                    if (currentTime - lastUpdateTime >= 500 || writtenBytes == totalBytes) {
+                        lastUpdateTime = currentTime
+                        val reportedDone = packageOffset + writtenBytes
+                        val reportedTotal = if (packageTotal > 0) packageTotal else totalBytes
+                        val progress = if (reportedTotal > 0) {
+                            reportedDone.toFloat() / reportedTotal
+                        } else {
+                            0f
+                        }
+
+                        _downloadState.value = DownloadState.Downloading(
+                            modelId,
+                            progress,
+                            reportedDone,
+                            reportedTotal,
+                        )
+
+                        updateNotification(modelName, progress)
+                    }
+                }
+            }
+        }
+        return writtenBytes
     }
 
     private suspend fun unzipFile(zipFile: File, destDir: File) = withContext(Dispatchers.IO) {

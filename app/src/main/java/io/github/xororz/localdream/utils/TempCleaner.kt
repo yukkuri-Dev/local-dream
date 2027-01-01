@@ -5,6 +5,7 @@ import android.util.Log
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelRepository
 import io.github.xororz.localdream.data.ModelStorage
+import io.github.xororz.localdream.data.SharedFiles
 import io.github.xororz.localdream.service.ModelDownloadService
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +49,7 @@ object TempCleaner {
         var freed = 0L
         for (target in collectTargets(context)) {
             val size = sizeOf(target)
-            val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
+            val deleted = if (target.isDirectory) SharedFiles.deleteFolder(target) else target.delete()
             if (deleted) {
                 freed += size
             } else {

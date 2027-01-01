@@ -2495,7 +2495,7 @@ private fun FileManagerDialog(context: Context, onDismiss: () -> Unit, onFileDel
                         val fileToDelete = showDeleteConfirm!!
                         showDeleteConfirm = null
                         scope.launch {
-                            val deleted = withContext(Dispatchers.IO) { fileToDelete.delete() }
+                            val deleted = withContext(Dispatchers.IO) { SharedFiles.delete(fileToDelete) }
                             if (deleted) {
                                 onFileDeleted()
                                 selectedFolder?.let { loadFilesForFolder(it) }

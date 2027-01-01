@@ -218,7 +218,7 @@ data class Model(
             PinnedModels.unpin(context, listOf(id))
 
             if (modelDir.exists() && modelDir.isDirectory) {
-                val deleted = modelDir.deleteRecursively()
+                val deleted = SharedFiles.deleteFolder(modelDir)
                 Log.d("Model", "Delete model $id: $deleted")
                 deleted
             } else {
@@ -467,6 +467,12 @@ data class Model(
             return files != null && files.isNotEmpty()
         }
 
+        /** The path under baseUrl and the name on disk of one of the [packageFiles]. */
+        fun packageEntry(entry: String): Pair<String, String> {
+            val remote = entry.substringBefore('|')
+            return remote to entry.substringAfter('|', remote.substringAfterLast('/'))
+        }
+
         fun isDitPackageDownloaded(
             context: Context,
             modelId: String,
@@ -477,9 +483,7 @@ data class Model(
             val marker = markerFileName(ditKind)
             if (marker.isEmpty() || !File(modelDir, marker).isFile) return false
             return packageFiles.all { entry ->
-                val remote = entry.substringBefore('|')
-                val local = entry.substringAfter('|', remote.substringAfterLast('/'))
-                File(modelDir, local).let { it.isFile && it.length() > 0L }
+                File(modelDir, packageEntry(entry).second).let { it.isFile && it.length() > 0L }
             }
         }
 

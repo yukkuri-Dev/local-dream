@@ -42,7 +42,8 @@ import kotlinx.coroutines.launch
  *
  * The layout under either root is the same, and other apps may read it:
  * - `models/<model id>/` - one folder per model, with its marker files
- *   (`finished`, `npucustom`, `SDXL`, `ZIMAGE`, ...)
+ *   (`finished`, `npucustom`, `SDXL`, `ZIMAGE`, ...). In app storage a file can be
+ *   a link to the same file of another model ([SharedFiles])
  * - `embeddings/` - textual-inversion `.safetensors`
  * - `temp_downloads/` - download scratch, not a model
  *
@@ -399,6 +400,12 @@ object ModelStorage {
             src.delete()
             return
         }
+        val link = SharedFiles.isLink(src)
+        if (link && !src.exists()) {
+            // The file it led to is gone, and with it what could be moved.
+            src.delete()
+            return
+        }
         val len = src.length()
         if (dst.exists()) {
             if (!journal.names(src, dst) || dst.length() != len) {
@@ -409,7 +416,9 @@ object ModelStorage {
             onBytes(len)
             return
         }
-        if (rename(src, dst)) {
+        // Shared storage has no links, so each model gets the file itself: it is copied for every
+        // link, and [deleteOrThrow] leaves the original to the links that are still to be moved.
+        if (!link && SharedFiles.linksTo(src).isEmpty() && rename(src, dst)) {
             onBytes(len)
             return
         }
@@ -456,7 +465,7 @@ object ModelStorage {
     }
 
     private fun deleteOrThrow(file: File) {
-        if (!file.delete()) throw IOException("cannot delete ${file.path}")
+        if (!SharedFiles.delete(file)) throw IOException("cannot delete ${file.path}")
     }
 
     /**

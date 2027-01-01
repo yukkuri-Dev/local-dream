@@ -385,7 +385,7 @@ suspend fun importDitModel(
         for ((file, source) in request.reuseFiles) {
             val target = File(modelDir, file.fileName)
             val linked = try {
-                Os.link(source.absolutePath, target.absolutePath)
+                Os.link(source.canonicalPath, target.absolutePath)
                 true
             } catch (e: Exception) {
                 Log.i("DitImport", "link ${source.name} failed, copying: ${e.message}")
