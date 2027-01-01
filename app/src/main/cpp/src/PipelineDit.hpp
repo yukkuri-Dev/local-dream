@@ -134,7 +134,8 @@ class PipelineDit : public Pipeline {
       throw std::invalid_argument(
           "native reference editing is not supported by this DiT model");
 
-    const bool video = kind_ == DIT_MODEL_FASTWAN || kind_ == DIT_MODEL_FASTH3;
+    const bool video = kind_ == DIT_MODEL_FASTWAN || kind_ == DIT_MODEL_WAN_TURBO ||
+                       kind_ == DIT_MODEL_FASTH3;
     api_->set_preview_interval(
         ctx_, !video && req.show_diffusion_process ? req.show_diffusion_stride : 0);
 

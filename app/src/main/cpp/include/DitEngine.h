@@ -39,6 +39,7 @@ typedef enum {
   DIT_MODEL_FASTWAN = 6,
   DIT_MODEL_FASTH3 = 7,
   DIT_MODEL_MINIMAX_H3_IMAGE = 8,
+  DIT_MODEL_WAN_TURBO = 9,
 } dit_model_kind;
 
 typedef struct {

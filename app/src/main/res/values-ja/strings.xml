@@ -555,6 +555,7 @@
     <string name="model_storage_conflict">%1$s には既に %2$s があります。どちらかを削除してから、もう一度お試しください。</string>
     <string name="model_storage_moving_blocked">モデルを移動中です。移動が終わってからもう一度お試しください。</string>
     <string name="fastwan_description">テキストや画像から動画を生成 · 3 ステップ</string>
+    <string name="wan_turbo_description">画像やテキストから動画を生成 · 4 ステップ · CC BY-NC-SA 4.0（非商用のみ）</string>
     <string name="fasth3_description">テキストから音声付き動画を生成 · 4 ステップ</string>
     <string name="video_swap_size">幅と高さを入れ替える</string>
     <string name="video_seconds">長さ（秒）</string>

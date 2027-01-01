@@ -1140,7 +1140,7 @@ fun ModelRunScreen(
         }
     }
 
-    // FastWan can start from a picture. It needs the VAE encoder, like img2img.
+    // Wan can start from a picture. It needs the VAE encoder, like img2img.
     val videoStartImage = if (videoModel?.supportsImage == true && useImg2img) {
         rememberVideoStartImage(currentWidth, currentHeight)
     } else {

@@ -52,6 +52,20 @@ class VideoModelTest {
     }
 
     @Test
+    fun wanTurboOnlyDiffersInItsWeightsAndSteps() {
+        val wan = VideoModel.FASTWAN
+        val turbo = VideoModel.fromKind("wanturbo")!!
+        assertEquals("video_wanturbo", turbo.id)
+        assertEquals(3, wan.steps)
+        assertEquals(4, turbo.steps)
+        assertEquals(wan.defaultResolution, turbo.defaultResolution)
+        for (seconds in VideoModel.durations) {
+            assertEquals(wan.framesForSeconds(seconds), turbo.framesForSeconds(seconds))
+        }
+        assertTrue(turbo.fitsVsa(2048, 2048, 15, "test"))
+    }
+
+    @Test
     fun onlyH3HasTheVsaTileLimit() {
         assertTrue(VideoModel.FASTWAN.fitsVsa(1280, 704, 15, "test"))
         assertTrue(VideoModel.FASTH3.fitsVsa(1024, 1024, 5, "test"))

@@ -203,7 +203,10 @@ constexpr size_t kDitComputeReserve = 1024 * kMiB;
 // values, which are MiB. Qwen Image 2.1 is exempt: it has no single_blocks stage and ran at 970 MiB.
 constexpr int kHtpV73ComputeLimitMiB = 860;
 
-// From this arch on, FastWan runs whole as before: its T5 (3.3 GB) and DiT (4.9 GB) were seen in one
+// Wan2.2 TI2V 5B. The two models differ in their DiT weights and sampling steps only.
+bool is_wan(dit_model_kind kind) { return kind == DIT_MODEL_FASTWAN || kind == DIT_MODEL_WAN_TURBO; }
+
+// From this arch on, Wan runs whole as before: its T5 (3.3 GB) and DiT (4.9 GB) were seen in one
 // segment on an 8 Elite (v79). Below it they do not fit: 8 Gen 2 maps 2 to 3 GiB, and an 8 Gen 3
 // already failed to map a 5.2 GB text encoder.
 constexpr int kHtpWholeVideoArch = 79;
@@ -304,7 +307,7 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   sd_ctx_params_t sd_params;
   sd_ctx_params_init(&sd_params);
   sd_params.diffusion_model_path = params->diffusion_model_path;
-  const bool wan = params->kind == DIT_MODEL_FASTWAN;
+  const bool wan = is_wan(params->kind);
   const bool h3 = params->kind == DIT_MODEL_FASTH3;
   if (wan)
     sd_params.t5xxl_path = params->llm_path;
@@ -380,7 +383,7 @@ void engine_destroy(dit_ctx *ctx) {
   delete ctx;
 }
 
-// Spatial tiles for the FastWan VAE, in latent pixels (16x16 image pixels).
+// Spatial tiles for the Wan VAE, in latent pixels (16x16 image pixels).
 struct VaeTiles {
   int width = 0;
   int height = 0;
@@ -434,8 +437,11 @@ bool plan_wan_vae_tiles(int width, int height, int budget_mib, int compute_limit
 
 bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frames,
                   int *count, sd_audio_t **audio) {
-  const bool wan = ctx->kind == DIT_MODEL_FASTWAN;
+  const bool wan = is_wan(ctx->kind);
+  const bool turbo = ctx->kind == DIT_MODEL_WAN_TURBO;
   float wan_sigmas[] = {1.f, 0.757f, 0.522f, 0.f};
+  // Steps 1000, 750, 500 and 250 with the flow shift of 5 that the model was trained with.
+  float turbo_sigmas[] = {1.f, 0.9375f, 0.83333333f, 0.625f, 0.f};
   float h3_sigmas[] = {0.99991659f, 0.97283256f, 0.92307692f, 0.8f, 0.f};
   sd_vid_gen_params_t gen;
   sd_vid_gen_params_init(&gen);
@@ -449,8 +455,10 @@ bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frame
   auto &sample = gen.sample_params;
   sample.guidance.txt_cfg = sample.guidance.img_cfg = 1.f;
   sample.sample_method = wan ? LCM_SAMPLE_METHOD : EULER_SAMPLE_METHOD;
-  sample.custom_sigmas = wan ? wan_sigmas : h3_sigmas;
-  sample.custom_sigmas_count = wan ? std::size(wan_sigmas) : std::size(h3_sigmas);
+  sample.custom_sigmas = turbo ? turbo_sigmas : wan ? wan_sigmas : h3_sigmas;
+  sample.custom_sigmas_count = turbo ? std::size(turbo_sigmas)
+                               : wan ? std::size(wan_sigmas)
+                                     : std::size(h3_sigmas);
   sample.sample_steps = sample.custom_sigmas_count - 1;
   if (wan) {
     gen.vae_tiling_params.temporal_tiling = true;
@@ -589,7 +597,7 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
 
   sd_image_t *images = nullptr;
   int image_count = 0;
-  const bool video_model = ctx->kind == DIT_MODEL_FASTWAN || ctx->kind == DIT_MODEL_FASTH3;
+  const bool video_model = is_wan(ctx->kind) || ctx->kind == DIT_MODEL_FASTH3;
   sd_audio_t *audio = nullptr;
   const bool ok = video_model ? sample_video(ctx, *params, &images, &image_count, &audio)
                               : generate_image(ctx->sd, &gen, &images, &image_count);

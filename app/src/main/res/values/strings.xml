@@ -566,6 +566,7 @@
     <string name="model_storage_conflict">%1$s already contains %2$s. Delete one of the copies, then try again.</string>
     <string name="model_storage_moving_blocked">Models are being moved. Try again once the move has finished.</string>
     <string name="fastwan_description">Text or image to video · 3 steps</string>
+    <string name="wan_turbo_description">Image or text to video · 4 steps · CC BY-NC-SA 4.0 (non-commercial use only)</string>
     <string name="fasth3_description">Text to video with audio · 4 steps</string>
     <string name="video_swap_size">Swap width and height</string>
     <string name="video_seconds">Duration (s)</string>

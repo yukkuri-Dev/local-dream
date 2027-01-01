@@ -72,6 +72,7 @@ struct ServerOptions {
     kKrea2Turbo,
     kAnimaDit,
     kFastWan,
+    kWanTurbo,
     kFastH3,
     kMiniMaxH3Image,
   };
@@ -114,6 +115,7 @@ struct ServerOptions {
   // DiT formats served by libdit_engine.so: no fixed canvas, no QNN contexts.
   VideoType videoType() const {
     if (type == ModelType::kFastWan) return VideoType::FastWan;
+    if (type == ModelType::kWanTurbo) return VideoType::WanTurbo;
     if (type == ModelType::kFastH3) return VideoType::FastH3;
     return VideoType::None;
   }
@@ -130,7 +132,7 @@ static void showHelp() {
   std::cout
       << "Usage:\n"
          "  stable_diffusion_core --type "
-         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit|fastwan|fasth3|minimaxh3> "
+         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit|fastwan|wanturbo|fasth3|minimaxh3> "
          "--model_dir <dir> [--lib_dir <dir>] [options]\n"
          "  stable_diffusion_core --upscaler_mode [--lib_dir <dir>] "
          "[options]\n"
@@ -140,7 +142,8 @@ static void showHelp() {
          "Modes:\n"
          "  --type <type>          Model format: sd15cpu (MNN), sd15npu "
          "(QNN), sdxl (QNN), sdxlmnn (MNN), anima (QNN), "
-         "zimage/klein/qwen21/krea2turbo/animadit/fastwan/fasth3/minimaxh3 "
+         "zimage/klein/qwen21/krea2turbo/animadit/fastwan/wanturbo/fasth3/"
+         "minimaxh3 "
          "(DiT engine)\n"
          "  --upscaler_mode        Upscale-only server, no diffusion model\n"
          "  --convert <dir>        Convert model.safetensors in <dir> to MNN "
@@ -337,6 +340,8 @@ static ServerOptions processCommandLine(int argc, char **argv) {
     opts.type = ServerOptions::ModelType::kAnimaDit;
   else if (typeStr == "fastwan")
     opts.type = ServerOptions::ModelType::kFastWan;
+  else if (typeStr == "wanturbo")
+    opts.type = ServerOptions::ModelType::kWanTurbo;
   else if (typeStr == "fasth3")
     opts.type = ServerOptions::ModelType::kFastH3;
   else if (typeStr == "minimaxh3")
@@ -483,6 +488,9 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
         break;
       case ServerOptions::ModelType::kFastWan:
         kind = DIT_MODEL_FASTWAN;
+        break;
+      case ServerOptions::ModelType::kWanTurbo:
+        kind = DIT_MODEL_WAN_TURBO;
         break;
       case ServerOptions::ModelType::kFastH3:
         kind = DIT_MODEL_FASTH3;

@@ -4,6 +4,12 @@ import android.content.Context
 import io.github.xororz.localdream.R
 import java.io.File
 
+// The text encoder and the VAE of Wan2.2 TI2V 5B.
+private val WAN_COMMON_FILES = listOf(
+    "chatpig/umt5xxl-encoder-gguf/resolve/main/umt5xxl-encoder-q4_0.gguf|llm.gguf",
+    "Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan2.2_vae.safetensors|vae.safetensors",
+)
+
 enum class VideoModel(
     val kind: String,
     val defaultWidth: Int,
@@ -27,9 +33,21 @@ enum class VideoModel(
         listOf(
             "NidAll/FastWan2.2-TI2V-5B-INT8-ConvRot/resolve/main/" +
                 "fastwan2.2_ti2v_5b_int8_convrot.safetensors|dit.safetensors",
-            "chatpig/umt5xxl-encoder-gguf/resolve/main/umt5xxl-encoder-q4_0.gguf|llm.gguf",
-            "Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan2.2_vae.safetensors|vae.safetensors",
-        ),
+        ) + WAN_COMMON_FILES,
+    ),
+    WAN_TURBO(
+        "wanturbo",
+        1280,
+        704,
+        5,
+        4,
+        "Wan2.2 TI2V 5B Turbo",
+        R.string.wan_turbo_description,
+        "10GB",
+        listOf(
+            "SuShuHeng/wan2.2_it2v_5B_Turbo_ConvRot_INT8_INT4/resolve/main/" +
+                "wan2.2_ti2v_5b_turbo_int8_convrot.safetensors|dit.safetensors",
+        ) + WAN_COMMON_FILES,
     ),
     FASTH3(
         "fasth3",
@@ -57,13 +75,13 @@ enum class VideoModel(
     val defaultResolution = Resolution(defaultWidth, defaultHeight)
 
     // A picture can be the first frame of the video.
-    val supportsImage: Boolean get() = this == FASTWAN
+    val supportsImage: Boolean get() = this != FASTH3
 
     // Use the nearest valid frame count at 24 fps, including the initial frames.
     fun framesForSeconds(seconds: Int): Int {
         val target = seconds * FPS
         return when (this) {
-            FASTWAN -> target + 1
+            FASTWAN, WAN_TURBO -> target + 1
             FASTH3 -> 5 + ((target - 5 + 8) / 17) * 17
         }
     }
@@ -97,7 +115,7 @@ enum class VideoModel(
             negativePrompt = "",
             steps = steps.toFloat(),
             cfg = 1f,
-            scheduler = if (this == FASTWAN) "lcm" else "euler",
+            scheduler = if (this == FASTH3) "euler" else "lcm",
         ),
         ditKind = kind,
     )

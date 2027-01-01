@@ -16,14 +16,15 @@
 #include "SDUtils.hpp"
 #include "json.hpp"
 
-enum class VideoType { None, FastWan, FastH3 };
+enum class VideoType { None, FastWan, WanTurbo, FastH3 };
 
 // Only video backends have variable frame counts. Validate the effective
 // dimensions (including legacy "size") before opening the generation stream.
 inline void parseVideoSettings(const nlohmann::json &json, VideoType video,
                                bool image_available, GenerationRequest &req) {
-  const bool wan = video == VideoType::FastWan;
-  // FastWan takes a picture as the first frame of the video.
+  const bool turbo = video == VideoType::WanTurbo;
+  const bool wan = video == VideoType::FastWan || turbo;
+  // Wan takes a picture as the first frame of the video.
   if (json.contains("mask") || (json.contains("image") && !wan))
     throw std::invalid_argument(wan ? "Video generation does not support 'mask'"
                                     : "Video generation only supports text input");
@@ -48,8 +49,9 @@ inline void parseVideoSettings(const nlohmann::json &json, VideoType video,
   const int frames = read_int("video_frames", wan ? 121 : 243);
   if (frames < 5 || (wan ? frames > 361 || frames % 4 != 1
                          : frames > 362 || frames % 17 != 5))
-    throw std::invalid_argument(wan ? "FastWan requires 4n+1 frames (5..361)"
-                                    : "FastH3 requires 17n+5 frames (5..362)");
+    throw std::invalid_argument(turbo ? "Wan2.2 Turbo requires 4n+1 frames (5..361)"
+                                : wan ? "FastWan requires 4n+1 frames (5..361)"
+                                      : "FastH3 requires 17n+5 frames (5..362)");
   req.video_frames = frames;
   if (wan) return;
 

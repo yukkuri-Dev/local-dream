@@ -45,8 +45,9 @@ class VideoStartImageTest {
     }
 
     @Test
-    fun onlyFastWanTakesAPicture() {
+    fun onlyWanTakesAPicture() {
         assertTrue(VideoModel.FASTWAN.supportsImage)
+        assertTrue(VideoModel.WAN_TURBO.supportsImage)
         assertEquals(false, VideoModel.FASTH3.supportsImage)
     }
 }
