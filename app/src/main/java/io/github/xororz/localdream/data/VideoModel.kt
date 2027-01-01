@@ -56,6 +56,9 @@ enum class VideoModel(
     val id = "video_$kind"
     val defaultResolution = Resolution(defaultWidth, defaultHeight)
 
+    // A picture can be the first frame of the video.
+    val supportsImage: Boolean get() = this == FASTWAN
+
     // Use the nearest valid frame count at 24 fps, including the initial frames.
     fun framesForSeconds(seconds: Int): Int {
         val target = seconds * FPS

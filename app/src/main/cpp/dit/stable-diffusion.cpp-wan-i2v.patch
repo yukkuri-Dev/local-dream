@@ -1,0 +1,18 @@
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index c37fafd..3061544 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -913,7 +913,12 @@ namespace sd::pipeline {
+ 
+             int64_t t1             = ggml_time_ms();
+             auto init_img          = start_image.reshape({start_image.shape()[0], start_image.shape()[1], 1, start_image.shape()[2], 1});
+-            auto init_image_latent = sd->encode_first_stage(init_img);  // [b, c, 1, h/vae_scale_factor, w/vae_scale_factor]
++            // The tiles are for decoding the video. One image takes less memory than the diffusion model
++            // does after it, so encode it as a whole: no seams in the frame that all others follow.
++            const bool tiled              = sd->vae_tiling_params.enabled;
++            sd->vae_tiling_params.enabled = false;
++            auto init_image_latent        = sd->encode_first_stage(init_img);  // [b, c, 1, h/vae_scale_factor, w/vae_scale_factor]
++            sd->vae_tiling_params.enabled = tiled;
+             if (init_image_latent.empty()) {
+                 LOG_ERROR("failed to encode init video frame");
+                 return std::nullopt;

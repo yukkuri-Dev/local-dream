@@ -1140,10 +1140,17 @@ fun ModelRunScreen(
         }
     }
 
+    // FastWan can start from a picture. It needs the VAE encoder, like img2img.
+    val videoStartImage = if (videoModel?.supportsImage == true && useImg2img) {
+        rememberVideoStartImage(currentWidth, currentHeight)
+    } else {
+        null
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         PickVisualMedia(),
     ) { uri ->
-        uri?.let { processSelectedImage(it) }
+        uri?.let { videoStartImage?.pick(it) ?: processSelectedImage(it) }
     }
 
     val editPhotoPickerLauncher = rememberLauncherForActivityResult(
@@ -1182,7 +1189,7 @@ fun ModelRunScreen(
     val contentPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent(),
     ) { uri ->
-        uri?.let { processSelectedImage(it) }
+        uri?.let { videoStartImage?.pick(it) ?: processSelectedImage(it) }
     }
 
     val requestStoragePermissionLauncher = rememberLauncherForActivityResult(
@@ -1940,6 +1947,17 @@ fun ModelRunScreen(
     }
 
     if (videoModel != null) {
+        val cropSource = videoStartImage?.cropSource
+        if (cropSource != null) {
+            CropImageScreen(
+                imageUri = cropSource,
+                width = currentWidth,
+                height = currentHeight,
+                onCropComplete = { _, _, rect -> videoStartImage.finishCrop(rect) },
+                onCancel = { videoStartImage.cancelCrop() },
+            )
+            return
+        }
         VideoRunPanel(
             modifier = modifier,
             model = model,
@@ -1960,6 +1978,8 @@ fun ModelRunScreen(
             prompt = promptField,
             seed = seed,
             onSeedChange = onSeedChange,
+            startImage = videoStartImage,
+            onPickImage = { onSelectImageClick() },
             onBack = { if (isRunning) showInterruptDialog = true else handleExit() },
             onStop = { showInterruptDialog = true },
             onGenerate = {
@@ -1973,6 +1993,7 @@ fun ModelRunScreen(
                     putExtra("width", currentWidth)
                     putExtra("height", currentHeight)
                     seed.toLongOrNull()?.let { putExtra("seed", it) }
+                    if (videoStartImage?.frame != null) putExtra("has_image", true)
                 }
                 context.startForegroundService(intent)
             },

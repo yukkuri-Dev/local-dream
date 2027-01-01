@@ -81,6 +81,8 @@ apply_local_patches("${SDCPP_DIR}"
     # FastWan: a T5 encoder that finds no memory on the NPU fails the generation with an error instead of a
     # GGML_ASSERT that takes the process down.
     stable-diffusion.cpp-text-encoder-errors.patch
+    # FastWan, image to video: encode the picture as a whole, not in the tiles that are meant for decoding.
+    stable-diffusion.cpp-wan-i2v.patch
 )
 apply_local_patches("${SDCPP_DIR}/ggml"
     ggml.patch

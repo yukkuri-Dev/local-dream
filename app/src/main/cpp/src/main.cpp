@@ -504,7 +504,8 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
         // window cannot hold the DiT next to the TE or VAE (8 Gen 3 at
         // 1024x1024, any second generation), only one stage stays mapped.
         opts.dit_convrot && !opts.lowram ? "te=disk" : opts.dit_params_backend,
-        opts.dit_threads, opts.dit_vae_tile_size, !opts.no_img2img && !opts.isVideo());
+        opts.dit_threads, opts.dit_vae_tile_size,
+        !opts.no_img2img && opts.videoType() != VideoType::FastH3);
   }
 
   // Anima: Qwen "CLIP" (clip.bin, QNN) + split DiT (unet_part1/2.bin) + 16-ch

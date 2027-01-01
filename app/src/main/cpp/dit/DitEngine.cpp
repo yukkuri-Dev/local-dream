@@ -464,6 +464,13 @@ bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frame
       gen.vae_tiling_params.tile_size_y = tiles.height;
       gen.vae_tiling_params.target_overlap = tiles.overlap;
     }
+    // Image to video: the picture becomes the first frame and stays as it is, the others are generated.
+    if (params.init_image_rgb && params.init_width > 0 && params.init_height > 0) {
+      gen.init_image.width = static_cast<uint32_t>(params.init_width);
+      gen.init_image.height = static_cast<uint32_t>(params.init_height);
+      gen.init_image.channel = 3;
+      gen.init_image.data = const_cast<uint8_t *>(params.init_image_rgb);
+    }
   } else {
     sample.flow_shift = 12.f;
   }

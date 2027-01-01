@@ -3,12 +3,14 @@ package io.github.xororz.localdream.ui.screens
 import android.content.Intent
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +35,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
@@ -60,6 +64,8 @@ internal fun VideoRunPanel(
     prompt: PromptFieldController,
     seed: String,
     onSeedChange: (String) -> Unit,
+    startImage: VideoStartImage?,
+    onPickImage: () -> Unit,
     onBack: () -> Unit,
     onStop: () -> Unit,
     onGenerate: () -> Unit,
@@ -122,6 +128,7 @@ internal fun VideoRunPanel(
                 minLines = 4,
                 modifier = Modifier.fillMaxWidth(),
             )
+            startImage?.let { StartImagePicker(it, width, height, !running, onPickImage) }
             OutlinedTextField(
                 value = seed,
                 onValueChange = { if (it.isEmpty() || it.toUIntOrNull() != null) onSeedChange(it) },
@@ -178,11 +185,51 @@ internal fun VideoRunPanel(
             } else {
                 Button(
                     onClick = onGenerate,
-                    enabled = ready && fitsVsa && prompt.text.isNotBlank(),
+                    enabled = ready && fitsVsa && prompt.text.isNotBlank() &&
+                        (startImage == null || !startImage.isChosen || startImage.isReady(width, height)),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.generate_video)) }
             }
         }
+    }
+}
+
+@Composable
+private fun StartImagePicker(
+    image: VideoStartImage,
+    width: Int,
+    height: Int,
+    enabled: Boolean,
+    onPick: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        image.frame?.let { frame ->
+            Image(
+                bitmap = frame.asImageBitmap(),
+                contentDescription = stringResource(R.string.video_start_image),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .heightIn(max = 240.dp)
+                    .aspectRatio(frame.width.toFloat() / frame.height),
+            )
+        }
+        if (image.working) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onPick, enabled = enabled && !image.working, modifier = Modifier.weight(1f)) {
+                Text(stringResource(if (image.isChosen) R.string.video_change_image else R.string.video_add_image))
+            }
+            if (image.isChosen) {
+                OutlinedButton(onClick = { image.remove() }, enabled = enabled && !image.working) {
+                    Text(stringResource(R.string.video_remove_image))
+                }
+            }
+        }
+        Text(
+            stringResource(R.string.video_image_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

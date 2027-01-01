@@ -21,10 +21,14 @@ enum class VideoType { None, FastWan, FastH3 };
 // Only video backends have variable frame counts. Validate the effective
 // dimensions (including legacy "size") before opening the generation stream.
 inline void parseVideoSettings(const nlohmann::json &json, VideoType video,
-                               GenerationRequest &req) {
+                               bool image_available, GenerationRequest &req) {
   const bool wan = video == VideoType::FastWan;
-  if (json.contains("image") || json.contains("mask"))
-    throw std::invalid_argument("Video generation only supports text input");
+  // FastWan takes a picture as the first frame of the video.
+  if (json.contains("mask") || (json.contains("image") && !wan))
+    throw std::invalid_argument(wan ? "Video generation does not support 'mask'"
+                                    : "Video generation only supports text input");
+  if (json.contains("image") && !image_available)
+    throw std::invalid_argument("Image input is disabled on this backend");
   auto read_int = [&](const char *key, int fallback) {
     auto it = json.find(key);
     if (it == json.end()) return fallback;
@@ -87,7 +91,7 @@ inline GenerationRequest parseGenerationRequest(const nlohmann::json &json,
       "seed", (unsigned)hashSeed(
                   std::chrono::system_clock::now().time_since_epoch().count()));
   if (video != VideoType::None) {
-    parseVideoSettings(json, video, req);
+    parseVideoSettings(json, video, img2img_available, req);
   } else if (json.contains("size")) {
     req.width = req.height = json.value("size", 512);
   } else {
@@ -131,7 +135,9 @@ inline GenerationRequest parseGenerationRequest(const nlohmann::json &json,
     req.width = 1024;
     req.height = 1024;
   }
-  req.denoise_strength = json.value("denoise_strength", 0.6f);
+  // A video keeps its picture as the first frame and runs every step for the others.
+  req.denoise_strength =
+      video != VideoType::None ? 1.0f : json.value("denoise_strength", 0.6f);
 
   auto sanitize_format = [](std::string f) {
     return (f == "jpeg" || f == "png") ? f : std::string("raw");
